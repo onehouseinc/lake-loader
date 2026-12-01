@@ -18,8 +18,10 @@ import ai.onehouse.lakeloader.configs.MergeMode.{DeleteInsert, UpdateInsert}
 import ai.onehouse.lakeloader.configs.{ApiType, LoadConfig, MergeMode, OperationType, StorageFormat, WriteMode}
 import ai.onehouse.lakeloader.configs.StorageFormat.{Delta, Hudi, Iceberg, Parquet}
 import ai.onehouse.lakeloader.compaction.AsyncCompactionService
-import ai.onehouse.lakeloader.metrics.{MetricsCollector, RoundTiming}
+import ai.onehouse.lakeloader.layout.ShreddingLayoutInspector
+import ai.onehouse.lakeloader.metrics.{CompactionReport, MetricsCollector, PhaseMetricsListener, RoundReport, RoundTiming, RunReport}
 import ai.onehouse.lakeloader.parser.IncrementalLoaderParser
+import org.apache.spark.ListenerBusUtil
 import org.apache.hadoop.fs.Path
 import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.config.HoodieWriteConfig
@@ -36,7 +38,9 @@ import io.delta.tables.DeltaTable
 import java.io.Serializable
 import java.time.{Duration, Instant}
 
+import java.util.concurrent.TimeoutException
 import scala.collection.mutable.ListBuffer
+import scala.util.{Failure, Success, Try}
 
 class IncrementalLoader(
     val spark: SparkSession,
@@ -206,9 +210,18 @@ class IncrementalLoader(
                 compactionTargetFileSize: Long = 120 * 1024 * 1024,
                 deltaOptimizeWrite: Boolean = true,
                 recordKeyField: String = RECORD_KEY_FIELD_NAME,
-                partitionPathField: String = PARTITION_PATH_FIELD_NAME): Unit = {
+                partitionPathField: String = PARTITION_PATH_FIELD_NAME,
+                metricsOutputPath: Option[String] = None,
+                variantArm: Option[ShreddingLayoutInspector.Arms.Arm] = None,
+                runMetadata: Map[String, String] = Map.empty,
+                loaderArgs: Seq[String] = Seq.empty): Unit = {
     require(inputPath.nonEmpty, "Input path cannot be empty")
     require(outputPath.nonEmpty, "Output path cannot be empty")
+    val runStartMs = System.currentTimeMillis()
+    val reportRequested = metricsOutputPath.isDefined || variantArm.isDefined
+    val phaseListener = if (reportRequested) Some(new PhaseMetricsListener()) else None
+    val roundReports = new ListBuffer[RoundReport]()
+    var runFailure: Option[Throwable] = None
 
     val compactionStatus =
       if (asyncCompactionEnabled) s"ENABLED (every $compactionFrequencyCommits commits)" else "DISABLED"
@@ -224,6 +237,8 @@ class IncrementalLoader(
       case Hudi    => genHudiTableName(experimentId)
       case Iceberg => genIcebergTableName(experimentId)
       case Delta   => s"delta-$experimentId"
+      // writeToParquet always writes to <outputPath>/parquet
+      case Parquet => "parquet"
       case _       => experimentId
     }
     val tablePath = getTablePath(outputPath, tableName)
@@ -282,6 +297,8 @@ class IncrementalLoader(
 
     val allRoundTimes = new ListBuffer[Long]()
 
+    // Registered just before the try whose finally removes it, so failed setup cannot leak it.
+    phaseListener.foreach(spark.sparkContext.addSparkListener)
     try {
       (startRound until startRound + numRounds).foreach(roundNo => {
         println(s"""
@@ -306,6 +323,10 @@ class IncrementalLoader(
         spark.read
           .format(ChangeDataGenerator.DEFAULT_DATA_GEN_FORMAT)
           .load(s"$inputPath/$roundNo")
+
+      // Counted outside the timed write; parquet answers a count from its footers.
+      PhaseMetricsListener.clearPhase(spark.sparkContext)
+      val inputRecords = if (reportRequested) rawDF.count() else 0L
 
       if (cacheInput) {
         rawDF.cache()
@@ -352,6 +373,8 @@ class IncrementalLoader(
 
         while (attempt <= maxRetries && !success) {
           val startTime = Instant.now()
+          val phase = PhaseMetricsListener.roundPhase(roundNo, attempt)
+          PhaseMetricsListener.setPhase(spark.sparkContext, phase)
           try {
             if (attempt > 0) {
               println(s"""
@@ -380,7 +403,6 @@ class IncrementalLoader(
               partitionPathField)
 
             allRoundTimes += roundTiming.durationMs
-
             val batchMetrics = metricsCollector.recordBatch(
               roundNo,
               roundTiming.startTime,
@@ -397,6 +419,19 @@ class IncrementalLoader(
 
             // Notify compaction service of new commit
             compactionService.foreach(_.notifyNewCommit())
+            // Recorded last, so a failure above cannot leave a report for an attempt that is retried.
+            roundReports += RoundReport(
+              round = roundNo,
+              phase = phase,
+              operation = targetOperation.asString,
+              inputRecords = inputRecords,
+              startTimeMs = roundTiming.startTime.toEpochMilli,
+              endTimeMs = roundTiming.endTime.toEpochMilli,
+              durationMs = roundTiming.durationMs,
+              recordsPerSecond =
+                if (roundTiming.durationMs > 0) inputRecords * 1000.0 / roundTiming.durationMs else 0.0,
+              attempts = attempt + 1,
+              success = true)
             success = true
 
           } catch {
@@ -425,11 +460,31 @@ class IncrementalLoader(
           }
         }
 
+        PhaseMetricsListener.clearPhase(spark.sparkContext)
         inputDF.unpersist()
       })
+    } catch {
+      // Held until the report is written, so a failed run still leaves its report behind.
+      case e: Throwable => runFailure = Some(e)
     } finally {
       // Shutdown compaction service
-      compactionService.foreach(_.shutdown(runFinalCompaction))
+      try {
+        compactionService.foreach(_.shutdown(runFinalCompaction))
+      } catch {
+        case e: Throwable => if (runFailure.isEmpty) runFailure = Some(e) else runFailure.get.addSuppressed(e)
+      }
+      PhaseMetricsListener.clearPhase(spark.sparkContext)
+      phaseListener.foreach { listener =>
+        // Task events arrive asynchronously; let the queued ones reach the listener before removing it.
+        try {
+          ListenerBusUtil.waitUntilEmpty(spark.sparkContext, PhaseMetricsListener.DRAIN_TIMEOUT_MS)
+        } catch {
+          case _: TimeoutException =>
+            println(s"WARN: Spark listener events still queued after ${PhaseMetricsListener.DRAIN_TIMEOUT_MS}ms; " +
+              "phase metrics may miss the last tasks")
+        }
+        spark.sparkContext.removeSparkListener(listener)
+      }
     }
 
     println(s"""
@@ -439,8 +494,113 @@ class IncrementalLoader(
          |$lineSepBold
          |""".stripMargin)
 
-    // Print comprehensive metrics summary
-    metricsCollector.printSummary()
+    try {
+      // Print comprehensive metrics summary
+      metricsCollector.printSummary()
+
+      if (reportRequested) {
+        // Round 0 writes with initialOpts; later rounds and compactions write with opts. Only the
+        // option sets that actually wrote something are checked against the arm.
+        val roundsAttempted = metricsCollector.getBatchMetrics.map(_.roundNo).toSet
+        val usedWriteOptions =
+          (if (roundsAttempted.contains(0)) Seq(initialOpts) else Seq.empty) ++
+            (if (roundsAttempted.exists(_ > 0) || metricsCollector.getCompactionMetrics.nonEmpty) Seq(opts)
+             else Seq.empty)
+        reportRun(
+          inputPath,
+          tablePath,
+          experimentId,
+          runStartMs,
+          roundReports.toList,
+          phaseListener,
+          metricsOutputPath,
+          variantArm,
+          usedWriteOptions.map(ShreddingLayoutInspector.shreddingEnabledByConfig),
+          runMetadata,
+          loaderArgs,
+          runFailure)
+      }
+    } catch {
+      // When the run already failed, its failure is the one to surface; keep this one attached.
+      case e: Throwable if runFailure.isDefined => runFailure.get.addSuppressed(e)
+    }
+    runFailure.foreach(failure => throw failure)
+  }
+
+  /**
+   * Writes the run report and applies the VARIANT arm guard. The report is written before the
+   * guard fails the run, so a failed run still leaves its layout behind for inspection. Parts that
+   * cannot be collected are left out and listed in the report's errors rather than losing it. When
+   * the run itself failed, the report records that and the guard does not add a second failure.
+   */
+  private def reportRun(
+      inputPath: String,
+      tablePath: String,
+      experimentId: String,
+      runStartMs: Long,
+      rounds: Seq[RoundReport],
+      phaseListener: Option[PhaseMetricsListener],
+      metricsOutputPath: Option[String],
+      variantArm: Option[ShreddingLayoutInspector.Arms.Arm],
+      shreddingEnabledByConfig: Seq[Boolean],
+      runMetadata: Map[String, String],
+      loaderArgs: Seq[String],
+      runFailure: Option[Throwable]): Unit = {
+    val hadoopConf = spark.sparkContext.hadoopConfiguration
+    val reportErrors = ListBuffer[String]()
+    def collect[T](part: String)(value: => T): Option[T] =
+      Try(value) match {
+        case Success(collected) => Some(collected)
+        case Failure(error) =>
+          reportErrors += s"$part: $error"
+          None
+      }
+    val layoutAttempt = variantArm.map(arm =>
+      Try(ShreddingLayoutInspector.inspect(tablePath, hadoopConf, Some(arm), shreddingEnabledByConfig)))
+    val layout = layoutAttempt.flatMap(_.toOption)
+    val report = RunReport(
+      schemaVersion = RunReport.SCHEMA_VERSION,
+      experimentId = experimentId,
+      tablePath = tablePath,
+      startTimeMs = runStartMs,
+      endTimeMs = System.currentTimeMillis(),
+      runMetadata = runMetadata,
+      loaderArgs = loaderArgs,
+      generator = collect("generator")(RunReport.readGeneratorRecords(inputPath, hadoopConf)).getOrElse(Seq.empty),
+      environment = collect("environment")(RunReport.environment(spark)),
+      rounds = rounds,
+      compactions = metricsCollector.getCompactionMetrics.map(compaction =>
+        CompactionReport(
+          compaction.runId,
+          compaction.startTime.toEpochMilli,
+          compaction.endTime.toEpochMilli,
+          compaction.durationMs,
+          compaction.success)),
+      phases = phaseListener.map(_.snapshot().values.toSeq.sortBy(_.phase)).getOrElse(Seq.empty),
+      table = collect("table")(RunReport.tableStorageStats(tablePath, hadoopConf)),
+      shreddingLayout = layout,
+      shreddingLayoutError = layoutAttempt.flatMap(_.failed.toOption).map(_.toString),
+      runError = runFailure.map(_.toString),
+      reportErrors = reportErrors.toList)
+    val json = RunReport.toJson(report)
+    metricsOutputPath match {
+      case Some(directory) =>
+        val reportPath = s"$directory/$experimentId.json"
+        RunReport.write(json, reportPath, hadoopConf)
+        println(s"Run report written to $reportPath")
+      case None =>
+        println(json)
+    }
+    if (runFailure.isDefined) {
+      return
+    }
+    layoutAttempt.flatMap(_.failed.toOption).foreach { error =>
+      throw new IllegalStateException(s"Could not inspect the VARIANT layout of $tablePath", error)
+    }
+    layout.flatMap(_.armGuard).filterNot(_.passed).foreach { guard =>
+      throw new IllegalStateException(
+        s"VARIANT layout of $tablePath contradicts the ${guard.arm} arm: ${guard.messages.mkString("; ")}")
+    }
   }
 
   def doWriteRound(
@@ -806,7 +966,11 @@ object IncrementalLoader {
           compactionTargetFileSize = config.compactionTargetFileSize,
           deltaOptimizeWrite = config.deltaOptimizeWrite,
           recordKeyField = config.recordKeyField,
-          partitionPathField = config.partitionPathField)
+          partitionPathField = config.partitionPathField,
+          metricsOutputPath = config.metricsOutputPath,
+          variantArm = config.variantArm,
+          runMetadata = config.runMetadata,
+          loaderArgs = args.toSeq)
         spark.stop()
       case None =>
         // scopt already prints help

@@ -14,6 +14,7 @@
 
 package ai.onehouse.lakeloader.configs
 
+import ai.onehouse.lakeloader.layout.ShreddingLayoutInspector
 import ai.onehouse.lakeloader.utils.StringUtils
 
 sealed trait OperationType {
@@ -194,4 +195,7 @@ case class LoadConfig(
                        compactionTargetFileSize: Long = 120 * 1024 * 1024,
                        deltaOptimizeWrite: Boolean = true,
                        recordKeyField: String = "key",
-                       partitionPathField: String = "partition")
+                       partitionPathField: String = "partition",
+                       metricsOutputPath: Option[String] = None,
+                       variantArm: Option[ShreddingLayoutInspector.Arms.Arm] = None,
+                       runMetadata: Map[String, String] = Map.empty)

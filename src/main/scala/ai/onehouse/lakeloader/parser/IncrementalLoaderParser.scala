@@ -15,8 +15,15 @@
 package ai.onehouse.lakeloader.parser
 
 import ai.onehouse.lakeloader.configs.{ApiType, LoadConfig, MergeMode, OperationType, StorageFormat, WriteMode}
+import ai.onehouse.lakeloader.layout.ShreddingLayoutInspector
 
 object IncrementalLoaderParser {
+  implicit val armRead: scopt.Read[ShreddingLayoutInspector.Arms.Arm] = scopt.Read.reads { s =>
+    ShreddingLayoutInspector.Arms.values.find(_.toString.equalsIgnoreCase(s)).getOrElse {
+      throw new IllegalArgumentException(
+        s"Invalid variant arm: $s. Valid values: ${ShreddingLayoutInspector.Arms.values.mkString(", ")}")
+    }
+  }
 
   val parser = new scopt.OptionParser[LoadConfig]("lake-loader | incremental loader") {
     head("lake-loader", "1.x")
@@ -136,6 +143,22 @@ object IncrementalLoaderParser {
     opt[String]("partition-path-field")
       .action((x, c) => c.copy(partitionPathField = x))
       .text("Field name to use as the partition path. Default: partition")
+
+    opt[String]("metrics-output-path")
+      .action((x, c) => c.copy(metricsOutputPath = Some(x)))
+      .text("Directory to write the run report to, as <experiment-id>.json: per-round timings and " +
+        "records/sec, compaction timings, per-phase Spark task metrics, table size and file counts, " +
+        "and the run's environment and arguments. Default: no report")
+
+    opt[ShreddingLayoutInspector.Arms.Arm]("variant-arm")
+      .action((x, c) => c.copy(variantArm = Some(x)))
+      .text(s"Benchmark arm the run belongs to: ${ShreddingLayoutInspector.Arms.values.mkString(", ")}. " +
+        "After the run, the table's parquet footers are inspected, the VARIANT layout is added to the " +
+        "report, and the run fails if the layout contradicts the arm. Default: no inspection")
+
+    opt[Map[String, String]]("run-metadata")
+      .action((x, c) => c.copy(runMetadata = x))
+      .text("Values to pin to the run report, e.g. hudi_commit=<sha>,lakeloader_commit=<sha>")
   }
 
   /**
