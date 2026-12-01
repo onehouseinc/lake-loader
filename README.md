@@ -92,8 +92,16 @@ spark-submit --class ai.onehouse.lakeloader.ChangeDataGenerator <jar-file> [opti
 | numPartitionsToUpdate | `--num-partitions-to-update`           | Int            | -1         | Number of partitions to update (-1 for all)                     |
 | zipfianShape          | `--zipfian-shape`                      | Double         | 2.93       | Shape parameter for Zipf distribution (higher = more skewed)    |
 | partitionDistribution | `--partition-distribution`             | String         | uniform    | Leading per-partition insert weights, zero-padded up to `--total-partitions`. Each segment must sum to 1.0. Use `;` to give round 0 a different distribution than rounds 1+ (e.g. `;0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1` → round 0 uniform, rounds 1+ concentrated in first 10 partitions). An empty segment = uniform across all partitions for that batch. |
+| numVariantColumns     | `--num-variant-columns`                | Int            | 0          | Number of VARIANT columns (`variantField<n>`) appended after the regular columns. Needs the `-Pspark4.1` build; cannot be combined with `--avro-schema`. |
+| variantPayloadSize    | `--variant-payload-size`               | Int            | 1024       | Approximate bytes per VARIANT value, spent on its string and array leaves (max 16 MiB) |
+| variantNumKeys        | `--variant-num-keys`                   | Int            | 8          | Keys per VARIANT object level; for `WideSparse`, the key universe each record samples from |
+| variantNestingDepth   | `--variant-nesting-depth`              | Int            | 1          | Object nesting depth of each VARIANT value (1 = flat) |
+| variantShape          | `--variant-shape`                      | VariantShape   | Stable     | `Stable` (same keys and types), `Heterogeneous` (same keys, mixed value types; see `--variant-type-consistency`), `WideSparse` (few keys per record out of a large universe) |
+| variantKeysPerRecord  | `--variant-keys-per-record`            | Int            | 10         | Keys per record with `--variant-shape WideSparse`; must not exceed `--variant-num-keys` |
+| variantTypeConsistency| `--variant-type-consistency`           | Double         | 0.5        | With `--variant-shape Heterogeneous`, the share of values (0.0–1.0) that keep their key's own type; the rest take another type. 1.0 behaves like Stable |
 
 **Notes**:
+* **VARIANT columns**: the generated rounds store VARIANT unshredded (`spark.sql.variant.writeShredding.enabled=false`), so the staged input reads back at the same cost whatever the loader writes. Update records get new VARIANT payloads of the same shape.
 * **Record count specification**: `--number-records-per-round` accepts a comma-separated list of record counts (e.g., `22000000,22000` for a large initial load followed by smaller incremental rounds). A single value applies uniformly to all rounds. If fewer values are provided than the number of rounds, the last value is repeated for remaining rounds.
 
 ## IncrementalLoader Parameters

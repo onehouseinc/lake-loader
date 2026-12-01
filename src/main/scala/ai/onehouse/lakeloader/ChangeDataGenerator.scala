@@ -15,14 +15,15 @@
 package ai.onehouse.lakeloader
 
 import ai.onehouse.lakeloader.ChangeDataGenerator.{genParallelRDD, COMPRESSION_RATIO_GUESS, PARTITION_PATH_FIELD_NAME, RECORD_KEY_FIELD_NAME}
-import ai.onehouse.lakeloader.configs.{DatagenConfig, KeyTypes, PartitionDistributionSpec, UpdatePatterns}
+import ai.onehouse.lakeloader.configs.{DatagenConfig, KeyTypes, PartitionDistributionSpec, UpdatePatterns, VariantSpec}
 import ai.onehouse.lakeloader.configs.KeyTypes.KeyType
 import ai.onehouse.lakeloader.configs.UpdatePatterns.{Uniform, UpdatePatterns, Zipf}
 import ai.onehouse.lakeloader.parser.ChangeDataGeneratorParser
-import ai.onehouse.lakeloader.utils.{AvroSchemaUtils, ComplexDataGenerator, MathUtils, StringUtils}
+import ai.onehouse.lakeloader.utils.{AvroSchemaUtils, ComplexDataGenerator, MathUtils, StringUtils, VariantJsonGenerator}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.CatalystUtil.partitionLocalLimit
+import org.apache.spark.sql.VariantUtil
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.{DataFrame, Row, SaveMode, SparkSession}
@@ -49,7 +50,9 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
   import spark.implicits._
 
   // Currently only supports flat schema.
-  private def getSchema(numFields: Int = 10): StructType = {
+  private def getSchema(
+      numFields: Int = 10,
+      variantSpec: VariantSpec = VariantSpec.disabled): StructType = {
     // First 4 fields are fixed: primary key, partition key, round id, and timestamp.
     val fields = Seq(
       StructField("key", StringType, nullable = false),
@@ -70,7 +73,11 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
           case 9 => StructField(s"intField1$i", IntegerType, nullable = true)
         }
       })
-    StructType(fields)
+    // VARIANT columns are appended after the regular ones.
+    val variantFields = VariantJsonGenerator
+      .variantColumnNames(numFields, variantSpec.numColumns)
+      .map(name => StructField(name, VariantUtil.variantType, nullable = false))
+    StructType(fields ++ variantFields)
   }
 
   private def generateNewRecord(
@@ -79,7 +86,8 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       partitionPaths: List[String],
       partitionDistributionCDF: List[Double],
       keyType: KeyType,
-      schema: StructType) = {
+      schema: StructType,
+      variantSpec: VariantSpec) = {
     ComplexDataGenerator.generateRow(
       schema,
       round,
@@ -87,7 +95,8 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       partitionDistributionCDF,
       keyType,
       size,
-      random)
+      random,
+      variantSpec)
   }
 
   /**
@@ -106,6 +115,8 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
    * @param startRound                     round to start generating from, default 0.
    * @param updatePatterns                 Update pattern for generating updates: random (uniform) or zipf (skewed).
    * @param numPartitionsToUpdate          Number of partitions to update (default -1/ none)
+   * @param variantSpec                    VARIANT columns to append (default: none). Needs the Spark 4.1
+   *                                       build. The generated files keep them unshredded.
    */
   def generateWorkload(
       path: String,
@@ -122,8 +133,12 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       updatePatterns: UpdatePatterns = UpdatePatterns.Uniform,
       numPartitionsToUpdate: Int = -1,
       zipfianShape: Double = 2.93,
-      avroSchemaPath: Option[String] = None): Unit = {
+      avroSchemaPath: Option[String] = None,
+      variantSpec: VariantSpec = VariantSpec.disabled): Unit = {
     require(path.nonEmpty, "Path cannot be empty")
+    require(
+      !variantSpec.isEnabled || avroSchemaPath.isEmpty,
+      "VARIANT columns cannot be combined with --avro-schema, since Avro has no variant type")
     require(
       totalPartitions != -1 || partitionDistributionMatrixOpt.isDefined,
       "Either set the total partitions or configure the partitionDistributionMatrixOpt")
@@ -147,8 +162,20 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       case Some(schemaPath) =>
         AvroSchemaUtils.loadSchemaFromAvscFile(schemaPath, spark.sparkContext.hadoopConfiguration)
       case None =>
-        getSchema(numColumns)
+        getSchema(numColumns, variantSpec)
     }
+
+    // The staged rounds are the shared input of both benchmark arms, so they must hold unshredded
+    // VARIANT: reading them back then costs the same whatever Hudi later writes. The session's
+    // previous setting is restored once the rounds are written.
+    val previousWriteShredding =
+      if (variantSpec.isEnabled) {
+        val previous = spark.conf.getOption(ChangeDataGenerator.SPARK_VARIANT_WRITE_SHREDDING_CONF)
+        spark.conf.set(ChangeDataGenerator.SPARK_VARIANT_WRITE_SHREDDING_CONF, "false")
+        Some(previous)
+      } else {
+        None
+      }
 
     // When a custom Avro schema is supplied, the user-provided --record-size is just a width hint
     // for variable-length fields (strings/binary). The actual on-disk row size depends on the schema
@@ -171,13 +198,16 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
              |$lineSepBold
              |""".stripMargin)
         (estimated, 1.0)
-      case None => (recordSize, COMPRESSION_RATIO_GUESS)
+      case None =>
+        val variantBytes = variantSpec.numColumns.toLong * variantSpec.payloadSize
+        (Math.toIntExact(recordSize + variantBytes), COMPRESSION_RATIO_GUESS)
     }
 
     ////////////////////////////////////////
     // Generating workload
     ////////////////////////////////////////
 
+    try {
     (startRound until startRound + numRounds).foreach(curRound => {
       val targetLocation = s"$path/$curRound"
       val partitionDistribution = computedPartitionDistMatrix(curRound)
@@ -225,7 +255,8 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
               partitionPaths,
               partitionDistributionCDF,
               keyType,
-              schema))
+              schema,
+              variantSpec))
 
         val insertsDF = spark.createDataFrame(insertsRDD, schema)
         val upsertDF =
@@ -240,7 +271,9 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
                 path,
                 targetParallelism,
                 curRound,
-                zipfianShape))
+                zipfianShape,
+                numColumns,
+                variantSpec))
 
         spark.time {
           upsertDF
@@ -254,6 +287,12 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
         spark.catalog.clearCache()
       }
     })
+    } finally {
+      previousWriteShredding.foreach {
+        case Some(value) => spark.conf.set(ChangeDataGenerator.SPARK_VARIANT_WRITE_SHREDDING_CONF, value)
+        case None => spark.conf.unset(ChangeDataGenerator.SPARK_VARIANT_WRITE_SHREDDING_CONF)
+      }
+    }
   }
 
   /**
@@ -303,7 +342,8 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
             partitionPaths = samplePartitionPaths,
             partitionDistributionCDF = sampleCDF,
             keyType = keyType,
-            schema = schema))
+            schema = schema,
+            variantSpec = VariantSpec.disabled))
 
       val sampleDF = spark.createDataFrame(sampleRDD, schema)
       sampleDF
@@ -322,6 +362,29 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
     }
   }
 
+  /**
+   * Replaces the VARIANT columns of an update batch with new payloads of the same shape. Without
+   * this, updates would rewrite byte-identical variant values and understate the write cost.
+   * Each payload is seeded from the record key, round and column, so it differs per row and column.
+   */
+  private def regenerateVariantColumns(
+      df: DataFrame,
+      numColumns: Int,
+      variantSpec: VariantSpec,
+      currentRound: Int): DataFrame = {
+    if (!variantSpec.isEnabled) {
+      return df
+    }
+    val jsonUdf =
+      udf((seed: Long) => VariantJsonGenerator.generateJson(variantSpec, new Random(seed)))
+    val variantColumns = VariantJsonGenerator.variantColumnNames(numColumns, variantSpec.numColumns)
+    val withJson = variantColumns.zipWithIndex.foldLeft(df) { case (acc, (name, columnIndex)) =>
+      val seed = xxhash64(col(RECORD_KEY_FIELD_NAME), lit(currentRound), lit(columnIndex))
+      acc.withColumn(name, jsonUdf(seed))
+    }
+    VariantUtil.parseJsonColumns(withJson, variantColumns)
+  }
+
   ////////////////////////////////////////
   // Generating updates based on distribution type.
   ////////////////////////////////////////
@@ -333,7 +396,9 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       path: String,
       targetParallelism: Int,
       currentRound: Int,
-      zipfianShape: Double): DataFrame = {
+      zipfianShape: Double,
+      numColumns: Int,
+      variantSpec: VariantSpec): DataFrame = {
     val rawUpdatesDF = updatePatterns match {
       case Uniform =>
         getRandomlyDistributedUpdates(
@@ -358,11 +423,13 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
     val updateSchema = rawUpdatesDF.schema
     // Regenerate all non-key scalar columns with new values so updates have different data.
     // Complex types (StructType, ArrayType, MapType) are left unchanged — sufficient for benchmarking.
-    val finalUpdatedDf = updateSchema.fields.foldLeft(rawUpdatesDF) { (df, field) =>
+    // VARIANT columns are regenerated separately below.
+    val scalarUpdatedDf = updateSchema.fields.foldLeft(rawUpdatesDF) { (df, field) =>
       field.name match {
         case "key" | "partition" => df
         case "round" => df.withColumn(field.name, lit(currentRound))
         case "ts" => df.withColumn(field.name, lit(newTs))
+        case _ if ComplexDataGenerator.isVariant(field.dataType) => df
         case _ =>
           field.dataType match {
             case StringType => df.withColumn(field.name, expr("uuid()"))
@@ -379,6 +446,8 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
           }
       }
     }
+    val finalUpdatedDf =
+      regenerateVariantColumns(scalarUpdatedDf, numColumns, variantSpec, currentRound)
 
     // NOTE: Applying this limit does not guarantee that exactly N elements will be contained in the
     //       returned dataset, since it might not be applying Spark's [[GlobalLimit]] operator.
@@ -505,6 +574,9 @@ object ChangeDataGenerator {
   val COMPRESSION_RATIO_GUESS = .66
   val DEFAULT_DATA_GEN_FORMAT: String = "parquet"
 
+  /** Spark's switch for shredding VARIANT columns when it writes parquet. */
+  val SPARK_VARIANT_WRITE_SHREDDING_CONF: String = "spark.sql.variant.writeShredding.enabled"
+
   /**
    * Validate and expand `partitionDistributionMatrixOpt` into the matrix consumed by the
    * generator. When the option is `None`, falls back to a uniform `1.0 / totalPartitions` row
@@ -599,7 +671,8 @@ object ChangeDataGenerator {
           updatePatterns = config.updatePattern,
           numPartitionsToUpdate = config.numPartitionsToUpdate,
           zipfianShape = config.zipfianShape,
-          avroSchemaPath = config.avroSchemaPath)
+          avroSchemaPath = config.avroSchemaPath,
+          variantSpec = config.variantSpec)
 
         spark.stop()
 

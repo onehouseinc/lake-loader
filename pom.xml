@@ -287,6 +287,22 @@
         <iceberg.version>1.12.0</iceberg.version>
         <delta.version>4.1.0</delta.version>
       </properties>
+      <dependencyManagement>
+        <dependencies>
+          <!-- iceberg-core 1.12 pulls Jackson 2.22 while Spark 4.1.1 ships 2.20. Spark's own jars
+               win on a cluster, so pin to Spark's version to keep the local classpath consistent. -->
+          <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-core</artifactId>
+            <version>2.20.0</version>
+          </dependency>
+          <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>2.20.0</version>
+          </dependency>
+        </dependencies>
+      </dependencyManagement>
     </profile>
   </profiles>
 
