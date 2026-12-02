@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper, SerializationFeat
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+import org.apache.spark.{SparkConf, SparkConfRedaction}
 import org.apache.spark.sql.SparkSession
 
 import java.nio.charset.StandardCharsets
@@ -53,7 +54,8 @@ case class CompactionReport(runId: Int, startTimeMs: Long, endTimeMs: Long, dura
 case class FileGroupStats(fileCount: Long, totalBytes: Long, averageFileBytes: Long)
 
 /**
- * What the table occupies on storage, outside the `.hoodie` directory, after the run. Every file
+ * What the table occupies on storage, outside its metadata directories (Hudi's `.hoodie`, Delta's
+ * `_delta_log`, Iceberg's `metadata`), after the run. Every file
  * counts, including older file slices the cleaner has not removed yet, so benchmark runs should
  * disable automatic cleaning to keep the totals independent of when the cleaner ran.
  */
@@ -153,6 +155,14 @@ object RunReport {
         }
   }
 
+  /**
+   * The Spark conf as it may appear in a report: entries whose key looks like a credential are
+   * left out, and Spark's own redaction then masks secrets found in keys or values, such as one
+   * passed inside spark.driver.extraJavaOptions.
+   */
+  def reportableSparkConf(conf: SparkConf): Map[String, String] =
+    SparkConfRedaction.redact(conf, conf.getAll.filterNot(_._1.matches(SECRET_CONF_PATTERN)).toSeq).toMap
+
   def environment(spark: SparkSession): RunEnvironment = {
     val sparkContext = spark.sparkContext
     // The driver is listed too; in local mode it is the only executor.
@@ -166,19 +176,20 @@ object RunReport {
       master = sparkContext.master,
       executorCount = Math.max(executors - 1, 1),
       defaultParallelism = sparkContext.defaultParallelism,
-      sparkConf = sparkContext.getConf.getAll.filterNot(_._1.matches(SECRET_CONF_PATTERN)).toMap)
+      sparkConf = reportableSparkConf(sparkContext.getConf))
   }
 
-  /** Sizes and counts every file under the table path, outside `.hoodie`, by kind of file. */
+  /** Sizes and counts every file under the table path, outside its metadata directories, by kind of file. */
   def tableStorageStats(tablePath: String, conf: Configuration): TableStorageStats = {
     val root = new Path(tablePath)
     val fs = root.getFileSystem(conf)
+    val hudiTable = ShreddingLayoutInspector.isHudiTable(root, conf)
     val sizesByKind = mutable.Map[String, mutable.ListBuffer[Long]]()
     val iterator = fs.listFiles(root, true)
     while (iterator.hasNext) {
       val file = iterator.next()
       val relative = root.toUri.relativize(file.getPath.toUri).getPath
-      if (!relative.split('/').contains(".hoodie")) {
+      if (!ShreddingLayoutInspector.isTableMetadataPath(relative, hudiTable)) {
         val kind = ShreddingLayoutInspector.classify(file.getPath.getName).toString
         sizesByKind.getOrElseUpdate(kind, mutable.ListBuffer[Long]()) += file.getLen
       }

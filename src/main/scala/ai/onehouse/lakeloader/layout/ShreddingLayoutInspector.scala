@@ -127,6 +127,23 @@ object ShreddingLayoutInspector {
   /** Hudi write option that turns VARIANT shredding on or off; on unless set to false. */
   val WRITE_SHREDDING_CONFIG: String = "hoodie.parquet.variant.write.shredding.enabled"
 
+  /**
+   * Hudi write option for inferring a shredding layout; on unless set to false. With inference off
+   * and no declared layout, which the generator never declares, Hudi writes VARIANT unshredded.
+   */
+  val SHREDDING_INFERENCE_CONFIG: String = "hoodie.parquet.variant.shredding.schema.inference.enabled"
+
+  /**
+   * Hudi write option for schema on read. It gives the write an internal schema, which also turns
+   * shredding layout inference off.
+   */
+  val SCHEMA_ON_READ_CONFIG: String = "hoodie.schema.on.read.enable"
+
+  private val HUDI_METADATA_DIR = ".hoodie"
+
+  /** Top-level directories where Delta and Iceberg keep table metadata rather than data files. */
+  private val NON_HUDI_METADATA_DIRS = Set("_delta_log", "metadata")
+
   // Mirrors Hudi's FileNameParser: native log files are <fg-id>_<write-token>_<instant>_<version>.log.<format>
   // and inline log files are .<fg-id>_<instant>.log.<version>_<write-token>.
   private val NATIVE_LOG_FILE_PATTERN =
@@ -158,12 +175,33 @@ object ShreddingLayoutInspector {
     case _ => FileKinds.Other
   }
 
-  /** Whether a set of Hudi write options leaves VARIANT shredding on. */
+  /**
+   * Whether a set of Hudi write options leaves VARIANT layout inference on, read the way Hudi reads
+   * booleans: shredding and inference are on only when unset or exactly "true" (any case), and
+   * schema on read, which turns inference off, is off unless exactly "true".
+   */
   def shreddingEnabledByConfig(writeOptions: Map[String, String]): Boolean =
-    !writeOptions.get(WRITE_SHREDDING_CONFIG).exists(_.trim.equalsIgnoreCase("false"))
+    Seq(WRITE_SHREDDING_CONFIG, SHREDDING_INFERENCE_CONFIG).forall(key =>
+      writeOptions.get(key).forall(_.equalsIgnoreCase("true"))) &&
+      !writeOptions.get(SCHEMA_ON_READ_CONFIG).exists(_.equalsIgnoreCase("true"))
+
+  /** Whether `root` is a Hudi table, which keeps all its metadata under `.hoodie`. */
+  def isHudiTable(root: Path, conf: Configuration): Boolean =
+    root.getFileSystem(conf).exists(new Path(root, HUDI_METADATA_DIR))
 
   /**
-   * Reads the footers of every data file under `tablePath`, skipping the `.hoodie` directory.
+   * Whether a path relative to a table's root is table metadata rather than a data file: `.hoodie`
+   * anywhere, and for tables that are not Hudi tables, Delta's `_delta_log` or Iceberg's `metadata`
+   * at the top level. A Hudi table keeps a top-level `metadata` directory, which can be a partition.
+   */
+  def isTableMetadataPath(relativePath: String, hudiTable: Boolean): Boolean = {
+    val segments = relativePath.split('/').filter(_.nonEmpty)
+    segments.contains(HUDI_METADATA_DIR) ||
+    (!hudiTable && segments.headOption.exists(NON_HUDI_METADATA_DIRS.contains))
+  }
+
+  /**
+   * Reads the footers of every data file under `tablePath`, skipping table metadata directories.
    *
    * @param shreddingEnabledByConfig  for each set of write options the run used, whether it left
    *                                  shredding on; empty when the options are not known
@@ -225,7 +263,7 @@ object ShreddingLayoutInspector {
       failures += "No data file holds a VARIANT column"
     }
     if (shreddingEnabledByConfig.isEmpty) {
-      notes += s"Write options not checked: $WRITE_SHREDDING_CONFIG unknown"
+      notes += s"Write options not checked: $WRITE_SHREDDING_CONFIG and $SHREDDING_INFERENCE_CONFIG unknown"
     }
     arm match {
       case Arms.Unshredded =>
@@ -233,11 +271,12 @@ object ShreddingLayoutInspector {
           failures += s"$shreddedFiles file columns carry typed_value in the unshredded arm"
         }
         if (shreddingEnabledByConfig.contains(true)) {
-          failures += s"The unshredded arm's write options leave $WRITE_SHREDDING_CONFIG on"
+          failures += s"The unshredded arm's write options leave shredding on; set $WRITE_SHREDDING_CONFIG=false"
         }
       case Arms.Shredded =>
         if (shreddingEnabledByConfig.contains(false)) {
-          failures += s"The shredded arm's write options set $WRITE_SHREDDING_CONFIG=false"
+          failures += s"The shredded arm's write options turn shredding layout inference off " +
+            s"($WRITE_SHREDDING_CONFIG or $SHREDDING_INFERENCE_CONFIG is not true, or $SCHEMA_ON_READ_CONFIG is true)"
         }
         inferenceAvailable match {
           case Some(false) =>
@@ -268,12 +307,13 @@ object ShreddingLayoutInspector {
 
   private def listDataFiles(root: Path, conf: Configuration): Seq[FileStatus] = {
     val fs = root.getFileSystem(conf)
+    val hudiTable = isHudiTable(root, conf)
     val files = mutable.ListBuffer[FileStatus]()
     val iterator = fs.listFiles(root, true)
     while (iterator.hasNext) {
       val file = iterator.next()
       val relative = root.toUri.relativize(file.getPath.toUri).getPath
-      if (!relative.split('/').contains(".hoodie")) {
+      if (!isTableMetadataPath(relative, hudiTable)) {
         files += file
       }
     }

@@ -17,7 +17,9 @@ package ai.onehouse.lakeloader
 import ai.onehouse.lakeloader.configs.LoadConfig
 import ai.onehouse.lakeloader.layout.ShreddingLayoutInspector
 import ai.onehouse.lakeloader.layout.ShreddingLayoutInspector._
+import ai.onehouse.lakeloader.metrics.RunReport
 import ai.onehouse.lakeloader.parser.IncrementalLoaderParser
+import org.apache.spark.SparkConf
 import org.scalatest.funsuite.AnyFunSuite
 
 class ShreddingLayoutInspectorTest extends AnyFunSuite {
@@ -113,21 +115,58 @@ class ShreddingLayoutInspectorTest extends AnyFunSuite {
     val unshreddedLeftOn = guard(Arms.Unshredded, kindReport(column(0)), Some(true), Seq(false, true))
     assert(!unshreddedLeftOn.passed)
     assert(unshreddedLeftOn.messages ===
-      Seq("The unshredded arm's write options leave hoodie.parquet.variant.write.shredding.enabled on"))
+      Seq("The unshredded arm's write options leave shredding on; " +
+        "set hoodie.parquet.variant.write.shredding.enabled=false"))
     val shreddedTurnedOff = guard(Arms.Shredded, kindReport(column(2)), Some(true), Seq(true, false))
     assert(!shreddedTurnedOff.passed)
     assert(shreddedTurnedOff.messages ===
-      Seq("The shredded arm's write options set hoodie.parquet.variant.write.shredding.enabled=false"))
+      Seq("The shredded arm's write options turn shredding layout inference off " +
+        "(hoodie.parquet.variant.write.shredding.enabled or " +
+        "hoodie.parquet.variant.shredding.schema.inference.enabled is not true, " +
+        "or hoodie.schema.on.read.enable is true)"))
     val unknown = guard(Arms.Shredded, kindReport(column(2)), Some(true), Seq.empty)
     assert(unknown.passed)
     assert(unknown.messages ===
-      Seq("Write options not checked: hoodie.parquet.variant.write.shredding.enabled unknown"))
+      Seq("Write options not checked: hoodie.parquet.variant.write.shredding.enabled and " +
+        "hoodie.parquet.variant.shredding.schema.inference.enabled unknown"))
   }
 
   test("reads the shredding switch from write options") {
     assert(shreddingEnabledByConfig(Map.empty))
     assert(shreddingEnabledByConfig(Map(WRITE_SHREDDING_CONFIG -> "true")))
-    assert(!shreddingEnabledByConfig(Map(WRITE_SHREDDING_CONFIG -> " FALSE ")))
+    assert(!shreddingEnabledByConfig(Map(WRITE_SHREDDING_CONFIG -> "false")))
+    // Without layout inference, and with no declared layout, Hudi writes VARIANT unshredded.
+    assert(!shreddingEnabledByConfig(Map(SHREDDING_INFERENCE_CONFIG -> "false")))
+    assert(shreddingEnabledByConfig(Map(SHREDDING_INFERENCE_CONFIG -> "TRUE")))
+    // Hudi reads anything but exactly "true" as false.
+    assert(!shreddingEnabledByConfig(Map(WRITE_SHREDDING_CONFIG -> "0")))
+    assert(!shreddingEnabledByConfig(Map(WRITE_SHREDDING_CONFIG -> " true")))
+    // Schema on read gives the write an internal schema, which turns inference off.
+    assert(!shreddingEnabledByConfig(Map(SCHEMA_ON_READ_CONFIG -> "true")))
+    assert(shreddingEnabledByConfig(Map(SCHEMA_ON_READ_CONFIG -> "false")))
+  }
+
+  test("table metadata directories of every format are kept out of data files") {
+    assert(isTableMetadataPath(".hoodie/metadata/files/f.parquet", hudiTable = true))
+    assert(isTableMetadataPath("2026-11-30/.hoodie/x", hudiTable = true))
+    assert(!isTableMetadataPath("2026-11-30/fg1-0_1-2-3_20261130101010101.parquet", hudiTable = true))
+    // In a Hudi table a top-level metadata directory can be a partition holding data.
+    assert(!isTableMetadataPath("metadata/fg1-0_1-2-3_20261130101010101.parquet", hudiTable = true))
+    assert(isTableMetadataPath("_delta_log/00000000000000000010.checkpoint.parquet", hudiTable = false))
+    assert(isTableMetadataPath("metadata/v3.metadata.json", hudiTable = false))
+    assert(!isTableMetadataPath("data/part-00000.parquet", hudiTable = false))
+    assert(!isTableMetadataPath("data/metadata/f.parquet", hudiTable = false))
+  }
+
+  test("report Spark conf drops credential keys and redacts secrets inside values") {
+    val conf = new SparkConf(loadDefaults = false)
+      .set("spark.master", "local[2]")
+      .set("spark.hadoop.fs.s3a.secret.key", "abc")
+      .set("spark.driver.extraJavaOptions", "-Dfs.s3a.secret.key=abc -Xss4m")
+    val reported = RunReport.reportableSparkConf(conf)
+    assert(reported.get("spark.master") === Some("local[2]"))
+    assert(!reported.contains("spark.hadoop.fs.s3a.secret.key"))
+    assert(!reported.getOrElse("spark.driver.extraJavaOptions", "").contains("abc"))
   }
 
   test("both arms fail when no file holds a VARIANT column") {

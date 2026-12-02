@@ -46,7 +46,7 @@
     <!-- Spark's own Jackson version; see the dependencyManagement section. -->
     <jackson.version>2.15.2</jackson.version>
     <spark.libversion>3.5</spark.libversion>
-    <scala.version>2.12.10</scala.version>
+    <scala.version>2.12.18</scala.version>
     <scala.libversion>2.12</scala.libversion>
     <hudi.version>1.1.1</hudi.version>
     <iceberg.version>1.9.0</iceberg.version>
@@ -111,6 +111,19 @@
             <configuration>
               <sources>
                 <source>${project.basedir}/src/main/spark${spark.libversion}/scala</source>
+              </sources>
+            </configuration>
+          </execution>
+          <execution>
+            <!-- Spark-line specific tests, e.g. src/test/spark4.1/scala -->
+            <id>add-spark-test-source</id>
+            <phase>generate-test-sources</phase>
+            <goals>
+              <goal>add-test-source</goal>
+            </goals>
+            <configuration>
+              <sources>
+                <source>${project.basedir}/src/test/spark${spark.libversion}/scala</source>
               </sources>
             </configuration>
           </execution>

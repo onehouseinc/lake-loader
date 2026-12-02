@@ -186,6 +186,18 @@ class VariantJsonGeneratorTest extends AnyFunSuite {
     assert(config.map(_.variantSpec.isEnabled) === Some(false))
   }
 
+  test("WideSparse gets a 200-key universe when --variant-num-keys is not given") {
+    val config = ChangeDataGeneratorParser.parser
+      .parse(Seq("-p", "/tmp/out", "--num-variant-columns", "1", "--variant-shape", "WideSparse"), DatagenConfig())
+      .get
+    assert(config.variantSpec.numKeys === 200)
+    assert(config.variantSpec.keysPerRecord === 10)
+    val stable = ChangeDataGeneratorParser.parser
+      .parse(Seq("-p", "/tmp/out", "--num-variant-columns", "1"), DatagenConfig())
+      .get
+    assert(stable.variantSpec.numKeys === 8)
+  }
+
   test("parser rejects an invalid variant spec") {
     Seq(
       Seq(
@@ -206,7 +218,6 @@ class VariantJsonGeneratorTest extends AnyFunSuite {
         "2",
         "--variant-num-keys",
         "50"),
-      Seq("--num-variant-columns", "1", "--variant-shape", "WideSparse"),
       Seq("--num-variant-columns", "1", "--variant-payload-size", "16777217"),
       Seq("--num-variant-columns", "1", "--variant-type-consistency", "1.5"),
       Seq("--num-variant-columns", "1", "--variant-type-consistency", "-0.1"),
