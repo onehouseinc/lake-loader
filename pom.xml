@@ -114,6 +114,19 @@
               </sources>
             </configuration>
           </execution>
+          <execution>
+            <!-- Spark-line specific tests, e.g. src/test/spark4.1/scala -->
+            <id>add-spark-test-source</id>
+            <phase>generate-test-sources</phase>
+            <goals>
+              <goal>add-test-source</goal>
+            </goals>
+            <configuration>
+              <sources>
+                <source>${project.basedir}/src/test/spark${spark.libversion}/scala</source>
+              </sources>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
       <plugin>
