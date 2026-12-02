@@ -399,6 +399,9 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       zipfianShape: Double,
       numColumns: Int,
       variantSpec: VariantSpec): DataFrame = {
+    // Update records get new VARIANT payloads below, so the previous payloads are never read:
+    // dropping them up front keeps them out of the shuffles and caches that pick the updated keys.
+    val variantColumns = VariantJsonGenerator.variantColumnNames(numColumns, variantSpec.numColumns)
     val rawUpdatesDF = updatePatterns match {
       case Uniform =>
         getRandomlyDistributedUpdates(
@@ -406,7 +409,8 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
           numUpdateRecords,
           numPartitionsToUpdate,
           path,
-          currentRound)
+          currentRound,
+          variantColumns)
       case Zipf =>
         getZipfDistributedUpdates(
           partitionPaths,
@@ -414,7 +418,8 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
           numPartitionsToUpdate,
           path,
           currentRound,
-          zipfianShape)
+          zipfianShape,
+          variantColumns)
       case _ =>
         throw new IllegalArgumentException(s"Unsupported update pattern: $updatePatterns")
     }
@@ -423,13 +428,13 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
     val updateSchema = rawUpdatesDF.schema
     // Regenerate all non-key scalar columns with new values so updates have different data.
     // Complex types (StructType, ArrayType, MapType) are left unchanged — sufficient for benchmarking.
-    // VARIANT columns are regenerated separately below.
+    // VARIANT columns were dropped above; they are regenerated below and appended in schema order,
+    // as the last columns, so the positional union with the inserts still lines up.
     val scalarUpdatedDf = updateSchema.fields.foldLeft(rawUpdatesDF) { (df, field) =>
       field.name match {
         case "key" | "partition" => df
         case "round" => df.withColumn(field.name, lit(currentRound))
         case "ts" => df.withColumn(field.name, lit(newTs))
-        case _ if ComplexDataGenerator.isVariant(field.dataType) => df
         case _ =>
           field.dataType match {
             case StringType => df.withColumn(field.name, expr("uuid()"))
@@ -464,14 +469,16 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       numPartitionsToWrite: Int,
       path: String,
       currentRound: Int,
-      zipfianShape: Double): DataFrame = {
+      zipfianShape: Double,
+      droppedColumns: Seq[String]): DataFrame = {
     val numRecordsPerPartition: List[Int] =
       MathUtils.zipfDistribution(numUpdateRecords, numPartitionsToWrite, shape = zipfianShape)
     val partitionsToUpdate = partitionPaths.take(numPartitionsToWrite)
     println(
       s"Generating zipf distributed updates from partitions for round # $currentRound: Partitions $partitionsToUpdate")
 
-    var sourceDf = spark.read.format(ChangeDataGenerator.DEFAULT_DATA_GEN_FORMAT).load(s"$path/*")
+    var sourceDf =
+      spark.read.format(ChangeDataGenerator.DEFAULT_DATA_GEN_FORMAT).load(s"$path/*").drop(droppedColumns: _*)
     sourceDf = sourceDf.filter(col("partition").isin(partitionsToUpdate: _*))
     sourceDf.createOrReplaceTempView("source_df_partitions")
 
@@ -520,12 +527,14 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       numUpdateRecords: Long,
       numPartitionsToWrite: Int,
       path: String,
-      currentRound: Int): DataFrame = {
+      currentRound: Int,
+      droppedColumns: Seq[String]): DataFrame = {
     val partitionsToUpdate = partitionPaths.take(numPartitionsToWrite)
     println(
       s"Generating random updates from partitions for round # $currentRound: Partitions $partitionsToUpdate")
 
-    var sourceDf = spark.read.format(ChangeDataGenerator.DEFAULT_DATA_GEN_FORMAT).load(s"$path/*")
+    var sourceDf =
+      spark.read.format(ChangeDataGenerator.DEFAULT_DATA_GEN_FORMAT).load(s"$path/*").drop(droppedColumns: _*)
     sourceDf = sourceDf.filter(col("partition").isin(partitionsToUpdate: _*))
     sourceDf.createOrReplaceTempView("source_df_partitions")
 

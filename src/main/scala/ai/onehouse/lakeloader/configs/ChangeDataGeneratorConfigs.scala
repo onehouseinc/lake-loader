@@ -36,7 +36,7 @@ case class DatagenConfig(
     partitionDistribution: Option[PartitionDistributionSpec] = None,
     numVariantColumns: Int = 0,
     variantPayloadSize: Int = 1024,
-    variantNumKeys: Int = 8,
+    variantNumKeys: Option[Int] = None,
     variantNestingDepth: Int = 1,
     variantShape: VariantShapes.VariantShape = VariantShapes.Stable,
     variantKeysPerRecord: Int = 10,
@@ -47,7 +47,7 @@ case class DatagenConfig(
     VariantSpec(
       numColumns = numVariantColumns,
       payloadSize = variantPayloadSize,
-      numKeys = variantNumKeys,
+      numKeys = variantNumKeys.getOrElse(VariantSpec.defaultNumKeys(variantShape)),
       nestingDepth = variantNestingDepth,
       shape = variantShape,
       keysPerRecord = variantKeysPerRecord,
@@ -71,7 +71,7 @@ case class DatagenConfig(
 case class VariantSpec(
     numColumns: Int = 0,
     payloadSize: Int = 1024,
-    numKeys: Int = 8,
+    numKeys: Int = VariantSpec.DEFAULT_NUM_KEYS,
     nestingDepth: Int = 1,
     shape: VariantShapes.VariantShape = VariantShapes.Stable,
     keysPerRecord: Int = 10,
@@ -102,6 +102,13 @@ case class VariantSpec(
 
 object VariantSpec {
   val disabled: VariantSpec = VariantSpec()
+
+  /** Keys per object when not given: 8, or a 200-key universe for the sparse shape. */
+  def defaultNumKeys(shape: VariantShapes.VariantShape): Int =
+    if (shape == VariantShapes.WideSparse) DEFAULT_WIDE_SPARSE_NUM_KEYS else DEFAULT_NUM_KEYS
+
+  val DEFAULT_NUM_KEYS: Int = 8
+  val DEFAULT_WIDE_SPARSE_NUM_KEYS: Int = 200
 
   /**
    * Default share of Heterogeneous values that keep their key's own type. At 0.5 every key has

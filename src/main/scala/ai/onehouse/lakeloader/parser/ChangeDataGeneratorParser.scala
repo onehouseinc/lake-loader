@@ -116,10 +116,10 @@ object ChangeDataGeneratorParser {
           "Default: 1024")
 
       opt[Int]("variant-num-keys")
-        .action((x, c) => c.copy(variantNumKeys = x))
+        .action((x, c) => c.copy(variantNumKeys = Some(x)))
         .text(
           "Keys per VARIANT object level. For --variant-shape WideSparse, the size of the key " +
-            "universe each record samples from. Default: 8")
+            "universe each record samples from. Default: 8, or 200 for WideSparse")
 
       opt[Int]("variant-nesting-depth")
         .action((x, c) => c.copy(variantNestingDepth = x))

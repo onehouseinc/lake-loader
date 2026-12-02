@@ -112,6 +112,19 @@
               </sources>
             </configuration>
           </execution>
+          <execution>
+            <!-- Spark-line specific tests, e.g. src/test/spark4.1/scala -->
+            <id>add-spark-test-source</id>
+            <phase>generate-test-sources</phase>
+            <goals>
+              <goal>add-test-source</goal>
+            </goals>
+            <configuration>
+              <sources>
+                <source>${project.basedir}/src/test/spark${spark.libversion}/scala</source>
+              </sources>
+            </configuration>
+          </execution>
         </executions>
       </plugin>
       <plugin>
@@ -174,6 +187,8 @@
         <version>${scalatest-maven-plugin.version}</version>
         <configuration>
           <reportsDirectory>${project.build.directory}/scalatest-reports</reportsDirectory>
+          <!-- Spark 4 needs these on JDK 17 to run a local session in tests; JDK 11 accepts them too. -->
+          <argLine>--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.action=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED -Djdk.reflect.useDirectMethodHandle=false</argLine>
           <junitxml>.</junitxml>
           <filereports>scalatest.txt</filereports>
         </configuration>
