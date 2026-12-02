@@ -1,0 +1,62 @@
+# The benchmark matrix: one cell per line, each run in both arms, REPEATS times.
+#
+# `base` is the reference cell (COW, Stable, ~1KB payload, 8 keys, flat, 2 VARIANT columns).
+# The `core` cells cover every table type and shape at that size. Every other cell changes one
+# factor of `base`, and its `sweep` names that factor, so the summary can line the cells of a sweep
+# up and show how shredding cost grows with it.
+#
+# Columns:
+#   cell         unique name, also the start of each run's experiment id
+#   table        cow | mor_v9 (Avro log files) | mor_v10 (native parquet log files)
+#   shape        Stable | Heterogeneous | WideSparse
+#   payload      approximate bytes per VARIANT value
+#   keys         keys per VARIANT object; for WideSparse, the key universe
+#   nesting      object nesting depth (1 = flat)
+#   columns      VARIANT columns per record
+#   records      records in round 0, then in every later round
+#   partitions   table partitions
+#   parallelism  write parallelism, and so the number of files each write is split into
+#   drift        keys per object in rounds 1+ (round 0 uses `keys`), or - for none
+#   sweep        base | core | payload | keys | nesting | columns | scale | drift | partitions
+#
+# Once a baseline is recorded, these cells are part of it.
+
+# cell              table    shape          payload  keys  nesting  columns  records           partitions  parallelism  drift  sweep
+base                cow      Stable         1024     8     1        2        1000000,200000    20          200          -      base
+core-cow-hetero     cow      Heterogeneous  1024     8     1        2        1000000,200000    20          200          -      core
+core-cow-sparse     cow      WideSparse     1024     200   1        2        1000000,200000    20          200          -      core
+core-morv9-stable   mor_v9   Stable         1024     8     1        2        1000000,200000    20          200          -      core
+core-morv9-hetero   mor_v9   Heterogeneous  1024     8     1        2        1000000,200000    20          200          -      core
+core-morv9-sparse   mor_v9   WideSparse     1024     200   1        2        1000000,200000    20          200          -      core
+core-morv10-stable  mor_v10  Stable         1024     8     1        2        1000000,200000    20          200          -      core
+core-morv10-hetero  mor_v10  Heterogeneous  1024     8     1        2        1000000,200000    20          200          -      core
+core-morv10-sparse  mor_v10  WideSparse     1024     200   1        2        1000000,200000    20          200          -      core
+
+# Payload size.
+payload-10k         cow      Stable         10240    8     1        2        1000000,200000    20          200          -      payload
+
+# Keys per object. Each shredded key adds a value/typed_value column pair, and Spark 4.1 caps the
+# shredded fields of a file (spark.sql.variant.shredding.maxSchemaWidth, 300). Across the 2
+# columns: 128 keys is 256 fields (under the cap), 160 is 320 and 256 is 512 (past it).
+keys-64             cow      Stable         1024     64    1        2        1000000,200000    20          200          -      keys
+keys-128            cow      Stable         1024     128   1        2        1000000,200000    20          200          -      keys
+keys-160            cow      Stable         1024     160   1        2        1000000,200000    20          200          -      keys
+keys-256            cow      Stable         1024     256   1        2        1000000,200000    20          200          -      keys
+
+# Nesting depth.
+nesting-3           cow      Stable         1024     8     3        2        1000000,200000    20          200          -      nesting
+
+# VARIANT columns per record.
+columns-1           cow      Stable         1024     8     1        1        1000000,200000    20          200          -      columns
+columns-8           cow      Stable         1024     8     1        8        1000000,200000    20          200          -      columns
+
+# Scale: 5x the records in 5x fewer files, about 125K rows per file, so the up to 4096 records
+# each file samples for inference are a small part of it, as in production-sized files.
+scale               cow      Stable         1024     8     1        2        5000000,1000000   20          40           -      scale
+
+# Key drift: rounds 1+ add keys round 0 did not have, so later files infer different layouts
+# that upserts have to merge with.
+drift               cow      Stable         1024     8     1        2        1000000,200000    20          200          16     drift
+
+# Many partitions: many files open, each buffering for inference, at once.
+partitions-200      cow      Stable         1024     8     1        2        1000000,200000    200         200          -      partitions
