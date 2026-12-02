@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Shared settings and helpers for the VARIANT shredding benchmark scripts. Sourced, not run.
+
+set -euo pipefail
+
+BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="${CONFIG_FILE:-$BENCH_DIR/benchmark.env}"
+# shellcheck source=benchmark.env
+source "$CONFIG_FILE"
+
+# Spark settings every benchmark run needs, whatever the cluster.
+# - pollingInterval: lets Spark sample executor heap per task, for the reports' peak heap.
+# - shuffle partitions fixed, without adaptive coalescing: round 0's input is sorted before the
+#   bulk_insert, so this decides how records are split into files, whatever the cluster size.
+# - Kryo and the Hudi extension and catalog: what Hudi's Spark integration expects.
+BENCHMARK_SPARK_CONF=(
+  spark.sql.shuffle.partitions=$WRITE_PARALLELISM
+  spark.sql.adaptive.coalescePartitions.enabled=false
+  spark.executor.metrics.pollingInterval=1s
+  spark.serializer=org.apache.spark.serializer.KryoSerializer
+  spark.kryo.registrator=org.apache.spark.HoodieSparkKryoRegistrar
+  spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension
+  spark.sql.catalog.spark_catalog=org.apache.spark.sql.hudi.catalog.HoodieCatalog
+)
+
+log() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+}
+
+# Runs a lake-loader main class through the configured launcher.
+# Usage: run_lake_loader <main class> <args...>
+run_lake_loader() {
+  local main_class=$1
+  shift
+  if [[ "$LAUNCHER" == "spark-submit-launcher" ]]; then
+    local conf_args=()
+    local conf
+    for conf in "${BENCHMARK_SPARK_CONF[@]}"; do
+      conf_args+=(--conf "$conf")
+    done
+    # SPARK_SUBMIT_ARGS is split on spaces on purpose: it holds several arguments.
+    # shellcheck disable=SC2086
+    spark-submit --class "$main_class" "${conf_args[@]}" $SPARK_SUBMIT_ARGS "$LAKE_LOADER_JAR" "$@"
+  else
+    BENCHMARK_SPARK_CONF="${BENCHMARK_SPARK_CONF[*]}" "$LAUNCHER" "$main_class" "$@"
+  fi
+}
+
+# Lowercases text; macOS ships bash 3.2, which has no ${var,,}.
+lower() {
+  echo "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# Folder of the fixed dataset for a shape and payload size.
+dataset_path() {
+  local shape=$1 payload_size=$2
+  echo "$DATA_ROOT/$(lower "$shape")-${payload_size}"
+}
+
+many_partitions_dataset_path() {
+  echo "$DATA_ROOT/$(lower "$MANY_PARTITIONS_SHAPE")-${MANY_PARTITIONS_PAYLOAD_SIZE}-p${MANY_PARTITIONS}"
+}
+
+# Commit of a git checkout, or "unknown" when there is none.
+commit_of() {
+  local repo=$1
+  if [[ -n "$repo" ]] && git -C "$repo" rev-parse HEAD >/dev/null 2>&1; then
+    local commit
+    commit=$(git -C "$repo" rev-parse --short=12 HEAD)
+    if [[ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]]; then
+      commit="$commit-dirty"
+    fi
+    echo "$commit"
+  else
+    echo "unknown"
+  fi
+}
+
+# The report metadata is passed as key=value,key=value, so values must not hold either separator.
+metadata_value() {
+  local value=$1
+  value=${value//,/;}
+  echo "${value//=/:}"
+}
