@@ -23,5 +23,6 @@ import org.apache.spark.util.Utils
 object SparkConfRedaction {
 
   def redact(conf: SparkConf, entries: Seq[(String, String)]): Seq[(String, String)] =
-    Utils.redact(conf, entries)
+    // toList: Spark 4 returns a scala.collection.Seq, which Scala 2.13 does not treat as a Seq.
+    Utils.redact(conf, entries).toList
 }

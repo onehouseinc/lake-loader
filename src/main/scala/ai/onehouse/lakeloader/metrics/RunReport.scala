@@ -179,16 +179,17 @@ object RunReport {
       sparkConf = reportableSparkConf(sparkContext.getConf))
   }
 
-  /** Sizes and counts every file under the table path, outside `.hoodie`, by kind of file. */
+  /** Sizes and counts every file under the table path, outside its metadata directories, by kind of file. */
   def tableStorageStats(tablePath: String, conf: Configuration): TableStorageStats = {
     val root = new Path(tablePath)
     val fs = root.getFileSystem(conf)
+    val hudiTable = ShreddingLayoutInspector.isHudiTable(root, conf)
     val sizesByKind = mutable.Map[String, mutable.ListBuffer[Long]]()
     val iterator = fs.listFiles(root, true)
     while (iterator.hasNext) {
       val file = iterator.next()
       val relative = root.toUri.relativize(file.getPath.toUri).getPath
-      if (!ShreddingLayoutInspector.isTableMetadataPath(relative)) {
+      if (!ShreddingLayoutInspector.isTableMetadataPath(relative, hudiTable)) {
         val kind = ShreddingLayoutInspector.classify(file.getPath.getName).toString
         sizesByKind.getOrElseUpdate(kind, mutable.ListBuffer[Long]()) += file.getLen
       }
