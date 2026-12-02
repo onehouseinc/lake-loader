@@ -16,7 +16,7 @@ package ai.onehouse.lakeloader.compaction
 
 import ai.onehouse.lakeloader.configs.StorageFormat
 import ai.onehouse.lakeloader.configs.StorageFormat.{Delta, Hudi, Iceberg}
-import ai.onehouse.lakeloader.metrics.MetricsCollector
+import ai.onehouse.lakeloader.metrics.{MetricsCollector, PhaseMetricsListener}
 import ai.onehouse.lakeloader.utils.SparkUtils.executeSparkSql
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration
@@ -67,6 +67,8 @@ class AsyncCompactionService(
   }
 
   private def runCompactionIfNeeded(): Unit = {
+    // A new thread inherits the Spark tag of the round that started it; drop it until a compaction runs.
+    PhaseMetricsListener.clearPhase(spark.sparkContext)
     // Ensure only one compaction runs at a time
     if (!isCompactionInProgress.compareAndSet(false, true)) {
       println("[AsyncCompaction] Compaction already in progress. Skipping.")
@@ -78,7 +80,7 @@ class AsyncCompactionService(
 
       val runId = compactionRunId.incrementAndGet()
       try {
-        val compactionRan = runCompaction()
+        val compactionRan = runCompaction(runId)
         if (compactionRan) {
           val endTime = Instant.now()
           val metrics =
@@ -104,6 +106,7 @@ class AsyncCompactionService(
           scheduleRetry()
       }
     } finally {
+      PhaseMetricsListener.clearPhase(spark.sparkContext)
       isCompactionInProgress.set(false)
     }
   }
@@ -118,14 +121,23 @@ class AsyncCompactionService(
     }
   }
 
-  private def runCompaction(): Boolean = {
+  /**
+   * Tags this thread's Spark jobs from here on with the compaction run, so their task metrics count
+   * toward it. Called only once a compaction is certain to run, so a check that finds nothing to
+   * compact never borrows the id of the next run.
+   */
+  private def startCompactionPhase(runId: Int): Unit =
+    PhaseMetricsListener.setPhase(spark.sparkContext, PhaseMetricsListener.compactionPhase(runId))
+
+  private def runCompaction(runId: Int): Boolean = {
     format match {
       case Hudi =>
         // Hudi schedules compaction internally, we just check for pending instants
-        runHudiCompaction()
+        runHudiCompaction(runId)
       case Iceberg =>
         // Only run compaction after N commits
         if (commitsSinceLastCompaction.get() >= compactionFrequencyCommits) {
+          startCompactionPhase(runId)
           runIcebergCompaction()
           commitsSinceLastCompaction.set(0)
           true
@@ -136,6 +148,7 @@ class AsyncCompactionService(
       case Delta =>
         // Only run compaction after N commits
         if (commitsSinceLastCompaction.get() >= compactionFrequencyCommits) {
+          startCompactionPhase(runId)
           runDeltaCompaction()
           commitsSinceLastCompaction.set(0)
           true
@@ -149,7 +162,7 @@ class AsyncCompactionService(
     }
   }
 
-  private def runHudiCompaction(): Boolean = {
+  private def runHudiCompaction(runId: Int): Boolean = {
     // Find the first pending compaction instant from the timeline
     val pendingCompactionInstant = getFirstPendingCompactionInstant
 
@@ -159,6 +172,7 @@ class AsyncCompactionService(
         val compactionSql =
           s"CALL run_compaction(op => 'run', path => '$tablePath', timestamp => $instant, options => '$optionsStr')"
         println(s"[AsyncCompaction] Running Hudi compaction for instant $instant")
+        startCompactionPhase(runId)
         executeSparkSql(spark, compactionSql)
         true
       case None =>

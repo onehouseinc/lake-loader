@@ -174,6 +174,9 @@ spark-submit --class ai.onehouse.lakeloader.IncrementalLoader <jar-file> [option
 | maxRetries            | `--max-retries`                        | Int                | 5                | Maximum retries for failed ingestion batches              |
 | compactionMinFileSize | `--compaction-min-file-size`            | Long               | 104857600        | Files smaller than this (bytes) are grouped and rewritten |
 | compactionTargetFileSize | `--compaction-target-file-size`      | Long               | 125829120        | Target file size (bytes) produced by compaction           |
+| metricsOutputPath     | `--metrics-output-path`                | String             | none             | Directory for the run report `<experiment-id>.json`: per-round time and records/sec, compaction time, per-phase GC time and peak heap, table bytes and file counts, environment, loader and generator arguments |
+| variantArm            | `--variant-arm`                        | Arm                | none             | `Shredded` or `Unshredded`. Inspects the table's parquet footers after the run, adds the VARIANT layout to the report, and fails the run when the layout contradicts the arm |
+| runMetadata           | `--run-metadata`                       | Map[String,String] | {}               | Values pinned to the run report, e.g. `hudi_commit=<sha>,lakeloader_commit=<sha>` |
 | deltaOptimizeWrite    | `--delta-optimize-write`               | Boolean            | true             | Enable optimized writes for Delta Lake partitioned tables |
 
 **Notes**:
