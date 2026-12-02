@@ -2,7 +2,7 @@
 """Summarizes the run reports of the VARIANT shredding benchmark.
 
 Reads every <experiment-id>.json report written by IncrementalLoader --metrics-output-path, groups
-runs by cell (table type, shape, payload size) and arm, and writes:
+runs by cell (the `cell` each run recorded; see matrix.cells) and arm, and writes:
 
   summary.json  every number below, for tools and for later --baseline comparisons
   summary.md    tables for people: per cell and metric, the median of each arm, their spread
@@ -158,12 +158,35 @@ def distribution(values):
     }
 
 
+# Settings a cell's runs record in their metadata, kept with the cell in the summary.
+CELL_SETTINGS = ("sweep", "table_type", "shape", "payload_size", "keys", "nesting", "variant_columns",
+                 "records", "partitions", "write_parallelism", "drift_keys")
+
+# The cell setting each sweep varies, and the metrics its table lines up.
+SWEEP_FACTORS = {
+    "payload": "payload_size",
+    "keys": "keys",
+    "nesting": "nesting",
+    "columns": "variant_columns",
+    "scale": "records",
+    "drift": "drift_keys",
+    "partitions": "partitions",
+}
+SWEEP_METRICS = [
+    ("bulk_insert_ms", "bulk_insert ms"),
+    ("upsert_ms", "upsert ms"),
+    ("executor_run_ms", "task run ms"),
+    ("table_bytes", "table bytes"),
+    ("peak_jvm_heap_bytes", "peak heap"),
+]
+
+
 def summarize(reports):
     cells = {}
     problems = []
     for report in reports:
         metadata = report["runMetadata"]
-        cell_key = f"{metadata['table_type']}/{metadata['shape']}/{metadata['payload_size']}"
+        cell_key = metadata.get("cell") or f"{metadata['table_type']}/{metadata['shape']}/{metadata['payload_size']}"
         arm = metadata["arm"]
         problem = run_problem(report)
         if problem:
@@ -171,9 +194,7 @@ def summarize(reports):
                              "problem": problem})
             continue
         cell = cells.setdefault(cell_key, {
-            "table_type": metadata["table_type"],
-            "shape": metadata["shape"],
-            "payload_size": metadata["payload_size"],
+            "settings": {key: metadata[key] for key in CELL_SETTINGS if key in metadata},
             "arms": {},
         })
         runs = cell["arms"].setdefault(arm, [])
@@ -211,6 +232,65 @@ def summarize(reports):
     }
     return {"schemaVersion": 1, "runs": len(used), "runsLeftOut": len(problems), "environment": environments,
             "cells": dict(sorted(cells.items())), "problems": problems}
+
+
+def sort_value(value):
+    """Orders sweep values numerically by their first number, e.g. "5000000;1000000" by 5000000.
+    "-" (no drift, the base cell) sorts first."""
+    if value in (None, "-"):
+        return (0, float("-inf"))
+    head = str(value).split(";")[0]
+    try:
+        return (0, float(head))
+    except ValueError:
+        return (1, str(value))
+
+
+def sweeps(summary):
+    """For each sweep, the base cell and the sweep's cells ordered by the setting the sweep varies."""
+    base = [(key, cell) for key, cell in summary["cells"].items() if cell["settings"].get("sweep") == "base"]
+    result = {}
+    for sweep, setting in SWEEP_FACTORS.items():
+        members = [(key, cell) for key, cell in summary["cells"].items() if cell["settings"].get("sweep") == sweep]
+        if not members:
+            continue
+        rows = []
+        for key, cell in sorted(base + members, key=lambda item: sort_value(item[1]["settings"].get(setting))):
+            row = {"cell": key, "value": cell["settings"].get(setting)}
+            for metric, _ in SWEEP_METRICS:
+                unshredded = cell["metrics"].get("Unshredded", {}).get(metric)
+                shredded = cell["metrics"].get("Shredded", {}).get(metric)
+                row[metric] = {
+                    "unshredded": unshredded["median"] if unshredded else None,
+                    "shredded": shredded["median"] if shredded else None,
+                    "ratio": cell["ratios"].get(metric),
+                }
+            fraction = cell["metrics"].get("Shredded", {}).get("base_file_shredded_fraction")
+            row["shredded_fraction"] = fraction["median"] if fraction else None
+            rows.append(row)
+        result[sweep] = {"setting": setting, "rows": rows}
+    return result
+
+
+def write_sweeps(out, sweep_tables):
+    """One table per sweep: each metric's shredded/unshredded ratio as the factor grows."""
+    if not sweep_tables:
+        return
+    out.write("\n## Sweeps\n\nEach sweep changes one setting of the base cell. Columns are shredded over "
+              "unshredded medians, with the shredded median in parentheses.\n")
+    for sweep, table in sweep_tables.items():
+        out.write(f"\n### {sweep} (varies `{table['setting']}`)\n\n")
+        columns = [table["setting"], "cell"] + [label for _, label in SWEEP_METRICS] + ["shredded fraction"]
+        out.write("| " + " | ".join(columns) + " |\n")
+        out.write("|" + "---|" * len(columns) + "\n")
+        for row in table["rows"]:
+            values = [str(row["value"]), row["cell"]]
+            for metric, _ in SWEEP_METRICS:
+                ratio = row[metric]["ratio"]
+                shredded = row[metric]["shredded"]
+                values.append(f"{ratio:.2f}x ({format_number(shredded)})" if ratio else format_number(shredded))
+            values.append(format_number(row["shredded_fraction"]))
+            out.write("| " + " | ".join(values) + " |\n")
 
 
 def compare_with_baseline(summary, baseline):
@@ -300,6 +380,8 @@ def write_markdown(path, summary, rows, comparison):
         columns = ["metric", "unshredded", "spread", "shredded", "spread", "ratio"]
         if comparison is not None:
             columns += ["shredded vs baseline", "unshredded vs baseline"]
+        write_sweeps(out, summary.get("sweeps"))
+
         current_cell = None
         for row in rows:
             if row["cell"] != current_cell:
@@ -332,6 +414,7 @@ def main():
     if not reports:
         sys.exit("No benchmark run reports found")
     summary = summarize(reports)
+    summary["sweeps"] = sweeps(summary)
     comparison = None
     if args.baseline:
         with open(args.baseline) as handle:

@@ -8,12 +8,16 @@ CONFIG_FILE="${CONFIG_FILE:-$BENCH_DIR/benchmark.env}"
 # shellcheck source=benchmark.env
 source "$CONFIG_FILE"
 
+# Write parallelism of the run being launched; run-matrix.sh sets it per cell.
+WRITE_PARALLELISM="${WRITE_PARALLELISM:-200}"
+
 # Spark settings every benchmark run needs, whatever the cluster.
 # - pollingInterval: lets Spark sample executor heap per task, for the reports' peak heap.
 # - shuffle partitions fixed, without adaptive coalescing: round 0's input is sorted before the
 #   bulk_insert, so this decides how records are split into files, whatever the cluster size.
 # - Kryo and the Hudi extension and catalog: what Hudi's Spark integration expects.
-BENCHMARK_SPARK_CONF=(
+benchmark_spark_conf() {
+  BENCHMARK_SPARK_CONF=(
   spark.sql.shuffle.partitions=$WRITE_PARALLELISM
   spark.sql.adaptive.coalescePartitions.enabled=false
   spark.executor.metrics.pollingInterval=1s
@@ -21,7 +25,8 @@ BENCHMARK_SPARK_CONF=(
   spark.kryo.registrator=org.apache.spark.HoodieSparkKryoRegistrar
   spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension
   spark.sql.catalog.spark_catalog=org.apache.spark.sql.hudi.catalog.HoodieCatalog
-)
+  )
+}
 
 log() {
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
@@ -32,6 +37,7 @@ log() {
 run_lake_loader() {
   local main_class=$1
   shift
+  benchmark_spark_conf
   if [[ "$LAUNCHER" == "spark-submit-launcher" ]]; then
     local conf_args=()
     local conf
@@ -51,14 +57,33 @@ lower() {
   echo "$1" | tr '[:upper:]' '[:lower:]'
 }
 
-# Folder of the fixed dataset for a shape and payload size.
-dataset_path() {
-  local shape=$1 payload_size=$2
-  echo "$DATA_ROOT/$(lower "$shape")-${payload_size}"
+# Prints the selected cells of CELLS_FILE, one per line, without comments or blank lines, in the
+# column order documented there. CELLS and SWEEPS narrow the selection.
+selected_cells() {
+  local fields
+  while read -r -a fields; do
+    [[ ${#fields[@]} -eq 0 || "${fields[0]}" == \#* ]] && continue
+    if [[ ${#fields[@]} -ne 12 ]]; then
+      echo "Cell '${fields[0]}' in $CELLS_FILE has ${#fields[@]} columns, expected 12" >&2
+      exit 1
+    fi
+    local cell=${fields[0]} sweep=${fields[11]}
+    [[ -n "$CELLS" && " $CELLS " != *" $cell "* ]] && continue
+    # Every sweep is read against the base cell, so selecting sweeps always keeps it.
+    [[ -n "$SWEEPS" && "$sweep" != "base" && " $SWEEPS " != *" $sweep "* ]] && continue
+    echo "${fields[*]}"
+  done <"$CELLS_FILE"
 }
 
-many_partitions_dataset_path() {
-  echo "$DATA_ROOT/$(lower "$MANY_PARTITIONS_SHAPE")-${MANY_PARTITIONS_PAYLOAD_SIZE}-p${MANY_PARTITIONS}"
+# Folder of the fixed dataset a cell uses. Cells with the same data settings share a dataset.
+# Usage: dataset_path <shape> <payload> <keys> <nesting> <columns> <records> <partitions> <drift>
+dataset_path() {
+  local shape=$1 payload=$2 keys=$3 nesting=$4 columns=$5 records=$6 partitions=$7 drift=$8
+  local name="$(lower "$shape")-${payload}-k${keys}-n${nesting}-c${columns}-r${records//,/_}-p${partitions}"
+  if [[ "$drift" != "-" ]]; then
+    name="${name}-drift${drift}"
+  fi
+  echo "$DATA_ROOT/$name"
 }
 
 # Commit of a git checkout, or "unknown" when there is none.

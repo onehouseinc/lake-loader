@@ -13,6 +13,11 @@ The benchmark compares two **arms** on identical input:
 Every run writes a JSON report (`IncrementalLoader --metrics-output-path`) and checks the VARIANT
 layout of the table it wrote against its arm (`--variant-arm`), failing the run when they disagree.
 
+**Write-only.** This measures what shredding costs when writing, not what it buys: the payoff is
+on reads that project individual VARIANT fields (e.g. `variant_get(v, '$.k1', 'long')`), which
+read one typed column instead of every row's whole value. A write slowdown in these results has to
+be weighed against a read benchmark run on the finished tables, which this runbook does not include.
+
 ## What runs
 
 Each run loads one fixed dataset into a fresh Hudi table over `ROUNDS` commits: round 0 is a
@@ -28,14 +33,34 @@ several write paths:
 For MOR, Avro log blocks stay unshredded and shred at compaction, while native parquet logs shred
 at write. Both need a run, because the cost moves between ingestion and compaction.
 
-The matrix is table type × shape (`Stable`, `Heterogeneous`, `WideSparse`) × VARIANT payload size
-(~1KB, ~10KB) × arm × `REPEATS`, plus one copy-on-write run with `MANY_PARTITIONS` partitions in
-both arms, which keeps many files, and so many shredding inference buffers, open at once. With
-the defaults that is 3 × 3 × 2 × 2 × 3 = 108 runs plus 6.
+The matrix is a list of cells in [`matrix.cells`](matrix.cells), each run in both arms,
+`REPEATS` times. Rather than the full cross product of every setting, it varies one factor at a
+time from a single base cell (COW, Stable, ~1KB payload, 8 keys, flat, 2 VARIANT columns):
+
+| Sweep | Varies | Cells beyond the base cell |
+|---|---|---|
+| core | table type × shape | COW, MOR v9 and MOR v10, each with Stable, Heterogeneous and WideSparse |
+| payload | bytes per VARIANT value | ~10KB |
+| keys | keys per object | 64, 128, 160, 256: on both sides of Spark 4.1's 300 shredded fields per file |
+| nesting | object nesting depth | 3 |
+| columns | VARIANT columns per record | 1, 8 |
+| scale | rows per file | 5× the records in 5× fewer files, about 125K rows each |
+| drift | keys added in later rounds | 8 keys in round 0, 16 in later rounds |
+| partitions | open files at once | 200 partitions |
+
+That is 20 cells, so 20 × 2 arms × 3 repeats = 120 runs with the defaults. The summary lines each
+sweep up against the base cell, so it shows whether shredding's cost grows linearly with the factor
+or changes shape somewhere, such as past the shredded-field cap.
+
+**The data is synthetic.** String values are random and unique (drawn from 88 characters), so the
+large-payload cells are mostly incompressible strings, and no cell has number-heavy JSON or
+repeated values. Real JSON (enums, status codes, metrics) dictionary-encodes and compresses well
+once shredded, so table size and write I/O here likely understate shredding's benefit.
 
 Everything a baseline depends on is pinned:
 
-- **Input:** generated once per shape and payload size and never regenerated.
+- **Input:** generated once per distinct set of data settings among the cells, and never
+  regenerated. Cells with the same data settings share a dataset.
 - **Write options:** the same for every run except the arm's shredding switch:
   - automatic cleaning off, so file counts and sizes do not depend on when the cleaner ran
   - fixed write parallelism and Spark shuffle partitions (adaptive coalescing off), so records are
@@ -106,7 +131,9 @@ Successful runs are recorded in `COMPLETED_RUNS_FILE`, kept per `RUN_NAME` under
 `~/.lake-loader-benchmarks/` on the machine that runs the script, so resume from that machine. Rerunning resumes, skipping them and retrying failed ones. The script exits non-zero and lists any failed runs. A run fails when the
 write fails or its arm guard fails, and it still writes its report, which says why.
 
-To run part of the matrix, override the dimension, e.g. `TABLE_TYPES=cow SHAPES=Stable`.
+To run part of the matrix, name cells or sweeps, e.g. `CELLS="base drift"` or `SWEEPS="core keys"`
+(selecting sweeps always keeps the base cell, since every sweep is read against it).
+Start with the smallest cells and check the reports before running the rest.
 
 ### 5. Summarize
 
@@ -120,8 +147,8 @@ benchmarks/variant-shredding/fetch-reports.sh reports/
 benchmarks/variant-shredding/summarize.py reports/ --output-dir summary/
 ```
 
-This writes `summary/summary.md` (tables), `summary.csv` and `summary.json`. For each cell and
-arm it gives the median of every metric over the repeats, the spread
+This writes `summary/summary.md` (tables), `summary.csv` and `summary.json`. It has one table per
+sweep, lining its cells up against the base cell, then for each cell and arm it gives the median of every metric over the repeats, the spread
 ((max − min) / median), and the shredded/unshredded ratio. It flags:
 
 - a cell whose layout fingerprints differ between repeats
@@ -177,14 +204,14 @@ proof that inference changed.
 ## Smoke test on one machine
 
 `local-launcher.sh` runs the same scripts in Spark local mode, without a Spark install (JDK 17 and
-the Hudi snapshot in `~/.m2` needed), with tiny settings:
+the Hudi snapshot in `~/.m2` needed), with the tiny cells of
+[`matrix-smoke.cells`](matrix-smoke.cells):
 
 ```bash
 LAUNCHER=benchmarks/variant-shredding/local-launcher.sh \
+CELLS_FILE=benchmarks/variant-shredding/matrix-smoke.cells \
 BENCHMARK_ROOT=/tmp/vsb COMPLETED_RUNS_FILE=/tmp/vsb/completed-runs.txt \
-ROUNDS=3 RECORDS_PER_ROUND=4000,2000 PARTITIONS=2 WRITE_PARALLELISM=4 REPEATS=2 \
-PAYLOAD_SIZES=1024 MANY_PARTITIONS=20 MANY_PARTITIONS_PAYLOAD_SIZE=1024 \
-HUDI_REPO=../hudi LAKE_LOADER_REPO=. \
+ROUNDS=3 REPEATS=2 HUDI_REPO=../hudi LAKE_LOADER_REPO=. \
 bash -c 'benchmarks/variant-shredding/generate-datasets.sh && benchmarks/variant-shredding/run-matrix.sh'
 ```
 
