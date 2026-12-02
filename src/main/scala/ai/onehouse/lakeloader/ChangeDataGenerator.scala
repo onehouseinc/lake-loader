@@ -17,6 +17,7 @@ package ai.onehouse.lakeloader
 import ai.onehouse.lakeloader.ChangeDataGenerator.{genParallelRDD, COMPRESSION_RATIO_GUESS, PARTITION_PATH_FIELD_NAME, RECORD_KEY_FIELD_NAME}
 import ai.onehouse.lakeloader.configs.{DatagenConfig, KeyTypes, PartitionDistributionSpec, UpdatePatterns, VariantSpec}
 import ai.onehouse.lakeloader.configs.KeyTypes.KeyType
+import ai.onehouse.lakeloader.metrics.RunReport
 import ai.onehouse.lakeloader.configs.UpdatePatterns.{Uniform, UpdatePatterns, Zipf}
 import ai.onehouse.lakeloader.parser.ChangeDataGeneratorParser
 import ai.onehouse.lakeloader.utils.{AvroSchemaUtils, ComplexDataGenerator, MathUtils, StringUtils, VariantJsonGenerator}
@@ -673,6 +674,16 @@ object ChangeDataGenerator {
           zipfianShape = config.zipfianShape,
           avroSchemaPath = config.avroSchemaPath,
           variantSpec = config.variantSpec)
+
+        // Recorded next to the dataset so every loader run on it can report how it was generated.
+        val generatorRecord = Map(
+          "args" -> args.toSeq,
+          "sparkVersion" -> spark.version,
+          "finishedAtMs" -> System.currentTimeMillis())
+        RunReport.write(
+          RunReport.toJson(generatorRecord),
+          RunReport.generatorRecordPath(config.outputPath, config.startRound),
+          spark.sparkContext.hadoopConfiguration)
 
         spark.stop()
 

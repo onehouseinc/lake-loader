@@ -43,6 +43,8 @@
     <build-helper-maven-plugin.version>3.6.0</build-helper-maven-plugin.version>
     <log4j.version>1.2.17</log4j.version>
     <spark.version>3.5.3</spark.version>
+    <!-- Spark's own Jackson version; see the dependencyManagement section. -->
+    <jackson.version>2.15.2</jackson.version>
     <spark.libversion>3.5</spark.libversion>
     <scala.version>2.12.10</scala.version>
     <scala.libversion>2.12</scala.libversion>
@@ -174,6 +176,8 @@
         <version>${scalatest-maven-plugin.version}</version>
         <configuration>
           <reportsDirectory>${project.build.directory}/scalatest-reports</reportsDirectory>
+          <!-- Spark 4 needs these on JDK 17 to run a local session in tests; JDK 11 accepts them too. -->
+          <argLine>--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.action=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED -Djdk.reflect.useDirectMethodHandle=false</argLine>
           <junitxml>.</junitxml>
           <filereports>scalatest.txt</filereports>
         </configuration>
@@ -193,6 +197,23 @@
       </resource>
     </resources>
   </build>
+
+  <dependencyManagement>
+    <dependencies>
+      <!-- Iceberg and Delta pull newer Jackson than Spark ships, which breaks Spark's Jackson Scala
+           module on the local classpath. Spark's own jars win on a cluster, so pin to its version. -->
+      <dependency>
+        <groupId>com.fasterxml.jackson.core</groupId>
+        <artifactId>jackson-core</artifactId>
+        <version>${jackson.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.fasterxml.jackson.core</groupId>
+        <artifactId>jackson-databind</artifactId>
+        <version>${jackson.version}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
 
   <dependencies>
     <dependency>
@@ -286,23 +307,8 @@
         <hudi.version>1.3.0-SNAPSHOT</hudi.version>
         <iceberg.version>1.12.0</iceberg.version>
         <delta.version>4.1.0</delta.version>
+        <jackson.version>2.20.0</jackson.version>
       </properties>
-      <dependencyManagement>
-        <dependencies>
-          <!-- iceberg-core 1.12 pulls Jackson 2.22 while Spark 4.1.1 ships 2.20. Spark's own jars
-               win on a cluster, so pin to Spark's version to keep the local classpath consistent. -->
-          <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-core</artifactId>
-            <version>2.20.0</version>
-          </dependency>
-          <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-databind</artifactId>
-            <version>2.20.0</version>
-          </dependency>
-        </dependencies>
-      </dependencyManagement>
     </profile>
   </profiles>
 
