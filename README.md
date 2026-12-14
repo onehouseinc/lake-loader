@@ -192,8 +192,8 @@ The IncrementalLoader supports asynchronous background compaction for Merge-On-R
 **Example with async compaction enabled (Hudi):**
 ```bash
 spark-submit --class ai.onehouse.lakeloader.IncrementalLoader <jar-file> \
-  --input-path s3a://input/data \
-  --output-path s3a://output/table \
+  --input-path s3a://example-input/data \
+  --output-path s3a://example-output/table \
   --format hudi \
   --write-mode merge-on-read \
   --async-compaction true \
@@ -203,8 +203,8 @@ spark-submit --class ai.onehouse.lakeloader.IncrementalLoader <jar-file> \
 **Example with async compaction enabled (Delta/Iceberg with file size tuning):**
 ```bash
 spark-submit --class ai.onehouse.lakeloader.IncrementalLoader <jar-file> \
-  --input-path s3a://input/data \
-  --output-path s3a://output/table \
+  --input-path s3a://example-input/data \
+  --output-path s3a://example-output/table \
   --format delta \
   --async-compaction true \
   --compaction-frequency-commits 5 \
@@ -263,8 +263,8 @@ The IncrementalLoader supports Delta Lake's `optimizeWrite` feature for partitio
 **Example:**
 ```bash
 spark-submit --class ai.onehouse.lakeloader.IncrementalLoader <jar-file> \
-  --input-path s3a://input/data \
-  --output-path s3a://output/table \
+  --input-path s3a://example-input/data \
+  --output-path s3a://example-output/table \
   --format delta \
   --delta-optimize-write true
 ```
@@ -290,8 +290,8 @@ The IncrementalLoader includes automatic retry logic for failed ingestion batche
 **Example:**
 ```bash
 spark-submit --class ai.onehouse.lakeloader.IncrementalLoader <jar-file> \
-  --input-path s3a://input/data \
-  --output-path s3a://output/table \
+  --input-path s3a://example-input/data \
+  --output-path s3a://example-output/table \
   --format iceberg \
   --max-retries 3
 ```
@@ -415,7 +415,7 @@ Using the spark-shell, you need to configure the following additional configs be
 ```
   --jars /usr/share/aws/iceberg/lib/iceberg-spark3-runtime.jar
   --conf spark.sql.catalog.my_catalog=org.apache.iceberg.spark.SparkCatalog \
-  --conf spark.sql.catalog.my_catalog.warehouse=s3://hudi-benchmark-source/icebergCatalog/ \
+  --conf spark.sql.catalog.my_catalog.warehouse=s3://example-bucket/icebergCatalog/ \
   --conf spark.sql.catalog.my_catalog.catalog-impl=org.apache.iceberg.aws.glue.GlueCatalog \
   --conf spark.sql.catalog.my_catalog.io-impl=org.apache.iceberg.aws.s3.S3FileIO \
   --conf spark.sql.defaultCatalog=my_catalog \
@@ -431,8 +431,8 @@ import ai.onehouse.lakeloader.configs.OperationType
 
 val experimentId = "emr_fact"
 val numRounds = 10
-val inputPath = "s3a://input/fact-data"
-val targetPath = "s3a://output/emr-fact"
+val inputPath = "s3a://example-input/fact-data"
+val targetPath = "s3a://example-output/emr-fact"
 
 val loader = new IncrementalLoader(spark, numRounds = numRounds)
 
@@ -453,8 +453,8 @@ import ai.onehouse.lakeloader.configs.OperationType
 
 val experimentId = "emr_dim"
 val numRounds = 10
-val inputPath = "s3a://input/dim-data"
-val targetPath = "s3a://output/emr-dim"
+val inputPath = "s3a://example-input/dim-data"
+val targetPath = "s3a://example-output/emr-dim"
 
 val loader = new IncrementalLoader(spark, numRounds = numRounds)
 
@@ -476,8 +476,8 @@ import ai.onehouse.lakeloader.configs.OperationType
 
 val experimentId = "emr_event"
 val numRounds = 10
-val inputPath = "s3a://input/event-data"
-val targetPath = "s3a://output/emr-event"
+val inputPath = "s3a://example-input/event-data"
+val targetPath = "s3a://example-output/emr-event"
 
 val loader = new IncrementalLoader(spark, numRounds = numRounds)
 
@@ -507,8 +507,8 @@ import ai.onehouse.lakeloader.configs.OperationType
 
 val experimentId = "dbr_fact"
 val numRounds = 10
-val inputPath = "s3a://input/fact-data"
-val targetPath = "s3a://output/dbr-fact"
+val inputPath = "s3a://example-input/fact-data"
+val targetPath = "s3a://example-output/dbr-fact"
 
 val loader = new IncrementalLoader(spark, numRounds = numRounds)
 
@@ -529,8 +529,8 @@ import ai.onehouse.lakeloader.configs.OperationType
 
 val experimentId = "dbr_dim"
 val numRounds = 10
-val inputPath = "s3a://input/dim-data"
-val targetPath = "s3a://output/dbr-dim"
+val inputPath = "s3a://example-input/dim-data"
+val targetPath = "s3a://example-output/dbr-dim"
 
 val loader = new IncrementalLoader(spark, numRounds = numRounds)
 
@@ -552,8 +552,8 @@ import ai.onehouse.lakeloader.configs.OperationType
 
 val experimentId = "dbr_event"
 val numRounds = 10
-val inputPath = "s3a://input/event-data"
-val targetPath = "s3a://output/dbr-event"
+val inputPath = "s3a://example-input/event-data"
+val targetPath = "s3a://example-output/dbr-event"
 
 val loader = new IncrementalLoader(spark, numRounds = numRounds)
 
