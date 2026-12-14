@@ -1,0 +1,44 @@
+# customer-id-guard PR check [ENG-52455]: flags customer/infra identifiers in PR text and commits.
+# Every trigger here runs the default branch's copy of this file (pull_request_target, issue_comment,
+# workflow_run), and nothing from the PR is checked out or run. Review events arrive via the
+# no-permission relay workflow. See docs/customer-id-guard.md in 10XEngineer.
+name: customer-id-guard
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+  issue_comment:
+    types: [created, edited]
+  workflow_run:
+    workflows: [customer-id-guard review relay]
+    types: [completed]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  statuses: write
+concurrency:
+  group: customer-id-guard-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+jobs:
+  scan:
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    steps:
+      - id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ -z "$PR_NUMBER" ] && [ -n "$RUN_SHA" ]; then  # fork PRs: workflow_run lists no PR
+            PR_NUMBER=$(gh pr list -R "$GITHUB_REPOSITORY" --state open --search "$RUN_SHA" --json number --jq '.[0].number')
+          fi
+          [ -n "$PR_NUMBER" ] || { echo "customer-id-guard: no PR for this event"; exit 1; }
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+          echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: onehouseinc/10XEngineer/.github/actions/customer-id-guard@main
+        with:
+          pr: ${{ steps.pr.outputs.number }}
+          head-sha: ${{ steps.pr.outputs.sha }}

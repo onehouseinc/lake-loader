@@ -1,0 +1,3 @@
+# customer-id-guard PR check [ENG-52455]: a PR must not be able to disable or fake its own check.
+# All of /.github/ (this file included), since any workflow can post a `customer-id-guard` status.
+/.github/  @onehouseinc/security-change-approvers

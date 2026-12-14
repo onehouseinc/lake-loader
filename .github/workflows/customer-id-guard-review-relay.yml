@@ -1,0 +1,15 @@
+# customer-id-guard [ENG-52455]: review events run the PR's own copy of a workflow, so this one has
+# no permissions and does nothing; its completion triggers customer-id-guard.yml via workflow_run,
+# which runs the default branch's copy with the permissions the check needs.
+name: customer-id-guard review relay
+on:
+  pull_request_review:
+    types: [submitted, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+permissions: {}
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "review on PR ${{ github.event.pull_request.number }}; customer-id-guard runs next"
