@@ -16,9 +16,12 @@ package ai.onehouse.lakeloader.parser
 
 import ai.onehouse.lakeloader.configs.KeyTypes.KeyType
 import ai.onehouse.lakeloader.configs.UpdatePatterns.UpdatePatterns
-import ai.onehouse.lakeloader.configs.{DatagenConfig, KeyTypes, PartitionDistributionSpec, UpdatePatterns}
+import ai.onehouse.lakeloader.configs.{DatagenConfig, KeyTypes, PartitionDistributionSpec, UpdatePatterns, VariantShapes, VariantSpec}
 import ai.onehouse.lakeloader.configs.ChangeDataGeneratorConfigs._
+import ai.onehouse.lakeloader.utils.VariantJsonGenerator
 import scopt.OptionParser
+
+import scala.util.{Failure, Success, Try}
 
 object ChangeDataGeneratorParser {
 
@@ -99,6 +102,51 @@ object ChangeDataGeneratorParser {
           "partitions for that batch. Examples (with --total-partitions 365): " +
           "'0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1' applies the same skew to every round; " +
           "';0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1' makes round 0 uniform and rounds 1+ skewed.")
+
+      opt[Int]("num-variant-columns")
+        .action((x, c) => c.copy(numVariantColumns = x))
+        .text(s"Number of VARIANT columns appended after the regular columns, named " +
+          s"${VariantJsonGenerator.VARIANT_FIELD_PREFIX}<n>. Each holds a generated JSON object, " +
+          "stored unshredded. Needs the -Pspark4.1 build. Cannot be combined with --avro-schema. " +
+          "Default: 0")
+
+      opt[Int]("variant-payload-size")
+        .action((x, c) => c.copy(variantPayloadSize = x))
+        .text("Approximate bytes per VARIANT value, spent on its string and array leaves. " +
+          "Default: 1024")
+
+      opt[Int]("variant-num-keys")
+        .action((x, c) => c.copy(variantNumKeys = Some(x)))
+        .text(
+          "Keys per VARIANT object level. For --variant-shape WideSparse, the size of the key " +
+            "universe each record samples from. Default: 8, or 200 for WideSparse")
+
+      opt[Int]("variant-nesting-depth")
+        .action((x, c) => c.copy(variantNestingDepth = x))
+        .text("Object nesting depth of each VARIANT value; 1 means a flat object. Default: 1")
+
+      opt[VariantShapes.VariantShape]("variant-shape")
+        .action((x, c) => c.copy(variantShape = x))
+        .text(s"How consistent VARIANT values are across records: " +
+          s"${VariantShapes.values.mkString(", ")}. Stable keeps the same keys and types; " +
+          "Heterogeneous keeps the keys but mixes value types; WideSparse gives each record a few " +
+          "keys out of a large universe. Default: Stable")
+
+      opt[Int]("variant-keys-per-record")
+        .action((x, c) => c.copy(variantKeysPerRecord = x))
+        .text("Keys each record carries with --variant-shape WideSparse. Default: 10")
+
+      opt[Double]("variant-type-consistency")
+        .action((x, c) => c.copy(variantTypeConsistency = x))
+        .text("With --variant-shape Heterogeneous, the share of values (0.0 to 1.0) that keep their " +
+          "key's own type; the rest take another type. 1.0 behaves like Stable. " +
+          s"Default: ${VariantSpec.DEFAULT_TYPE_CONSISTENCY}")
+
+      checkConfig(c =>
+        Try(c.variantSpec) match {
+          case Success(_) => success
+          case Failure(e) => failure(e.getMessage)
+        })
     }
 
   private[lakeloader] def parsePartitionDistribution(raw: String): PartitionDistributionSpec = {
