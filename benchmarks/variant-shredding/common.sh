@@ -10,16 +10,22 @@ source "$CONFIG_FILE"
 
 # Write parallelism of the run being launched; run-matrix.sh sets it per cell.
 WRITE_PARALLELISM="${WRITE_PARALLELISM:-200}"
+# Input splits Spark sizes its file reads for, in place of the cluster's total cores.
+INPUT_SPLITS=200
 
 # Spark settings every benchmark run needs, whatever the cluster.
 # - pollingInterval: lets Spark sample executor heap per task, for the reports' peak heap.
 # - shuffle partitions fixed, without adaptive coalescing: round 0's input is sorted before the
 #   bulk_insert, so this decides how records are split into files, whatever the cluster size.
+# - input splits fixed: Spark otherwise sizes them from the cluster's total cores, and the sort
+#   picks its range bounds by sampling each split, so files would hold different records on
+#   clusters of different sizes.
 # - Kryo and the Hudi extension and catalog: what Hudi's Spark integration expects.
 benchmark_spark_conf() {
   BENCHMARK_SPARK_CONF=(
   spark.sql.shuffle.partitions=$WRITE_PARALLELISM
   spark.sql.adaptive.coalescePartitions.enabled=false
+  spark.sql.files.minPartitionNum=$INPUT_SPLITS
   spark.executor.metrics.pollingInterval=1s
   spark.serializer=org.apache.spark.serializer.KryoSerializer
   spark.kryo.registrator=org.apache.spark.HoodieSparkKryoRegistrar

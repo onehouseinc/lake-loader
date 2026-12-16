@@ -63,11 +63,13 @@ Everything a baseline depends on is pinned:
   regenerated. Cells with the same data settings share a dataset.
 - **Write options:** the same for every run except the arm's shredding switch:
   - automatic cleaning off, so file counts and sizes do not depend on when the cleaner ran
-  - fixed write parallelism and Spark shuffle partitions (adaptive coalescing off), so records are
-    split into the same files on any cluster, each file samples the same records, and so infers
-    the same layout
+  - fixed write parallelism, Spark shuffle partitions (adaptive coalescing off) and input splits, so
+    records are split into the same files on any cluster, each file samples the same records, and so
+    infers the same layout
   - table version 9 or 10
   - no retries inside a run, so timings never include a failed attempt
+- **Run order:** both arms of a cell run back to back, and the arm that goes first alternates between
+  cells and repeats, so neither always gets the warmer cluster.
 - **Spark settings:** `spark.executor.metrics.pollingInterval` set, so peak executor heap is sampled.
 - **Reports:** each one records the Hudi and lake-loader commits, `CLUSTER_SPEC`, the Spark and
   Hudi versions, the Spark conf, and the full generator and loader arguments.
@@ -158,6 +160,46 @@ sweep, lining its cells up against the base cell, then for each cell and arm it 
 
 Keep `summary.json` together with the reports at the agreed location. It is what later runs are
 compared with.
+
+## Running on Kubernetes
+
+`eks-launcher.sh` runs every step as a `SparkApplication` of the
+[Spark operator](https://github.com/kubeflow/spark-operator) instead of through `spark-submit`. It
+uses the public Spark image: an init container copies the jars from S3 into each pod, so there is no
+image to build. It needs:
+
+- the Spark operator on the cluster, watching `EKS_NAMESPACE`, with its webhook enabled (it adds the
+  init container and the jars volume to the pods)
+- a service account that may create executor pods, read the jars, and read and write
+  `BENCHMARK_ROOT`, through an IAM role for service accounts (IRSA)
+- `kubectl`, pointed at the cluster by `KUBECONFIG`, and `jq` on the machine that runs the scripts
+- four jars in S3: lake-loader first, then the Hudi Spark 4.1 bundle, and the `hadoop-aws` and AWS SDK
+  bundle versions that match the Hadoop version Spark ships with
+
+```bash
+export LAUNCHER=benchmarks/variant-shredding/eks-launcher.sh
+export BENCHMARK_ROOT=s3a://<bucket>/variant-shredding-benchmark
+export EKS_AWS_REGION=<region> EKS_NAMESPACE=<namespace> EKS_SERVICE_ACCOUNT=<service account>
+export EKS_JAR_URIS="s3://<bucket>/jars/lake-loader-0.2.jar s3://<bucket>/jars/<hudi bundle>.jar s3://<bucket>/jars/hadoop-aws-<version>.jar s3://<bucket>/jars/bundle-<version>.jar"
+export EKS_EXECUTOR_INSTANCES=2 EKS_EXECUTOR_CORES=14 EKS_EXECUTOR_MEMORY=40g
+```
+
+`BENCHMARK_ROOT` must start with `s3a://` here, and `SPARK_SUBMIT_ARGS` is not used. The default sizes
+only suit a smoke test; keep the same sizes for every run being compared, and set
+`EKS_INSTANCE_TYPE` to pin the node type. The other settings are at the top of the script. With
+`EKS_DRY_RUN=true` it prints the application instead of submitting it; since the scripts would record
+such runs as completed, use it on the launcher alone:
+
+```bash
+EKS_DRY_RUN=true benchmarks/variant-shredding/eks-launcher.sh ai.onehouse.lakeloader.IncrementalLoader -e test
+```
+
+The machine running the scripts has to stay on: it submits the runs one at a time. If its login to the
+cluster expires, the launcher waits and carries on after a new login; the application itself keeps
+running. Ctrl-C deletes the running application and stops the matrix; without a valid login it cannot
+delete it, and says so. To stop it from elsewhere, signal the whole process group: killing only
+`run-matrix.sh` leaves its current run going. Completed and timed-out applications are deleted, and
+failed ones are kept for a day to look into (`EKS_KEEP_FAILED`, `EKS_TTL_SECONDS`).
 
 ## Comparing a later run with the baseline
 

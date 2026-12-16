@@ -95,14 +95,34 @@ run_one() {
   fi
 }
 
+# Arms in the order ARMS gives them, or reversed when the argument is odd.
+arms_in_order() {
+  local reversed="" arm
+  if (($1 % 2 == 0)); then
+    echo "$ARMS"
+    return
+  fi
+  for arm in $ARMS; do
+    reversed="$arm${reversed:+ $reversed}"
+  done
+  echo "$reversed"
+}
+
 # Repeats run outermost and arms innermost, so both arms of a cell run back to back and slow
-# drift on the cluster affects them alike. Cells are read on file descriptor 3, so nothing a run
-# starts can consume them, and in this shell, so FAILED_RUNS keeps what the loop adds.
+# drift on the cluster affects them alike. The arm that runs first alternates from one cell to the
+# next and from one repeat to the next, so neither arm always gets the warmer cluster; each cell's
+# order is balanced over an even number of repeats, and off by one over an odd number. Cells are
+# read on file descriptor 3, so nothing a run starts can consume them, and in this shell, so
+# FAILED_RUNS keeps what the loop adds.
 for repeat in $(seq 1 "$REPEATS"); do
+  cell_index=0
   while read -r -a cell_columns <&3; do
-    for arm in $ARMS; do
+    # Assigned first, so a failure stops the script rather than skipping the cell.
+    arm_order=$(arms_in_order $((repeat - 1 + cell_index)))
+    for arm in $arm_order; do
       run_one "$repeat" "$arm" "${cell_columns[@]}"
     done
+    cell_index=$((cell_index + 1))
   done 3< <(selected_cells)
 done
 
