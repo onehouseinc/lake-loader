@@ -108,6 +108,38 @@ class VariantWorkloadTest extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
+  test("a drift dataset gives later rounds, and their updates, a larger key set") {
+    val path = Files.createTempDirectory("variant-workload-drift").toString
+    val counts = List(2000L, 1000L, 1000L)
+    val round0 = variantSpec.copy(shape = VariantShapes.Stable, numKeys = 8)
+    new ChangeDataGenerator(spark, numRounds = 1).generateWorkload(
+      path,
+      roundsDistribution = counts,
+      numColumns = 10,
+      totalPartitions = 2,
+      numPartitionsToUpdate = 2,
+      variantSpec = round0)
+    new ChangeDataGenerator(spark, numRounds = 2).generateWorkload(
+      path,
+      roundsDistribution = counts,
+      numColumns = 10,
+      totalPartitions = 2,
+      numPartitionsToUpdate = 2,
+      startRound = 1,
+      variantSpec = round0.copy(numKeys = 16))
+
+    def keyCounts(round: Int): Set[Int] =
+      spark.read
+        .parquet(s"$path/$round")
+        .select(to_json(col("variantField10")).as("json"))
+        .collect()
+        .map(row => "\"k\\d+\":".r.findAllIn(row.getString(0)).size)
+        .toSet
+    assert(keyCounts(0) === Set(8))
+    assert(keyCounts(1) === Set(16))
+    assert(keyCounts(2) === Set(16))
+  }
+
   test("staged rounds are written unshredded, and the session setting is restored") {
     // Stable payloads are the ones Spark's own writer would shred if it were allowed to.
     val stable = variantSpec.copy(shape = VariantShapes.Stable)

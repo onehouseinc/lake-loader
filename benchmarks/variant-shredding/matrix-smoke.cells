@@ -1,0 +1,10 @@
+# A tiny version of matrix.cells for smoke-testing the scripts on one machine
+# (see "Smoke test on one machine" in README.md). Same columns as matrix.cells.
+
+# cell              table    shape          payload  keys  nesting  columns  records     partitions  parallelism  drift  sweep
+base                cow      Stable         1024     8     1        2        4000,2000   2           4            -      base
+core-cow-sparse     cow      WideSparse     1024     200   1        2        4000,2000   2           4            -      core
+core-morv9-stable   mor_v9   Stable         1024     8     1        2        4000,2000   2           4            -      core
+core-morv10-stable  mor_v10  Stable         1024     8     1        2        4000,2000   2           4            -      core
+keys-64             cow      Stable         1024     64    1        2        4000,2000   2           4            -      keys
+drift               cow      Stable         1024     8     1        2        4000,2000   2           4            16     drift

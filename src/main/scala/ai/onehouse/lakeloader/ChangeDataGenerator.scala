@@ -113,7 +113,9 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
    * @param targetDataFileSize             data file size hint that data generation will aim to produce
    * @param skipIfExists                   should skip generation for the rounds possibly generated during previous
    * @param keyType                        format for generating the primary key
-   * @param startRound                     round to start generating from, default 0.
+   * @param startRound                     round to start generating from, default 0. Rounds are indexed
+   *                                       by their absolute number, so `roundsDistribution` and the
+   *                                       partition matrix must cover rounds 0 to startRound + numRounds - 1.
    * @param updatePatterns                 Update pattern for generating updates: random (uniform) or zipf (skewed).
    * @param numPartitionsToUpdate          Number of partitions to update (default -1/ none)
    * @param variantSpec                    VARIANT columns to append (default: none). Needs the Spark 4.1
@@ -156,7 +158,10 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
     // could be explicitly provided as an optional parameter prescribing corresponding
     // distribution for every round
     val (targetPartitionsCount, computedPartitionDistMatrix) =
-      genPartitionsDistributionMatrix(totalPartitions, partitionDistributionMatrixOpt)
+      genPartitionsDistributionMatrix(
+        totalPartitions,
+        partitionDistributionMatrixOpt,
+        startRound + numRounds)
 
     val partitionPaths = genDateBasedPartitionValues(targetPartitionsCount)
     val schema = avroSchemaPath match {
@@ -569,13 +574,15 @@ class ChangeDataGenerator(val spark: SparkSession, val numRounds: Int = 10) exte
       .reverse
   }
 
+  /** Rounds are indexed by their absolute number, so the matrix covers rounds 0 to `totalRounds - 1`. */
   private def genPartitionsDistributionMatrix(
       totalPartitions: Int,
-      partitionDistributionMatrixOpt: Option[List[List[Double]]]) =
+      partitionDistributionMatrixOpt: Option[List[List[Double]]],
+      totalRounds: Int) =
     ChangeDataGenerator.genPartitionsDistributionMatrix(
       totalPartitions,
       partitionDistributionMatrixOpt,
-      numRounds)
+      totalRounds)
 }
 
 object ChangeDataGenerator {
@@ -586,6 +593,15 @@ object ChangeDataGenerator {
 
   /** Spark's switch for shredding VARIANT columns when it writes parquet. */
   val SPARK_VARIANT_WRITE_SHREDDING_CONF: String = "spark.sql.variant.writeShredding.enabled"
+
+  /**
+   * Record counts for rounds 0 to `totalRounds - 1`: the given per-round counts, with the last one
+   * repeated for the rounds it does not cover. Rounds are indexed by their absolute number, so a
+   * run resumed with --start-round still finds its rounds' counts.
+   */
+  private[lakeloader] def expandRoundsDistribution(counts: List[Long], totalRounds: Int): List[Long] =
+    if (counts.size >= totalRounds) counts.take(totalRounds)
+    else counts ++ List.fill(totalRounds - counts.size)(counts.last)
 
   /**
    * Validate and expand `partitionDistributionMatrixOpt` into the matrix consumed by the
@@ -656,19 +672,17 @@ object ChangeDataGenerator {
           .appName("ChangeDataGeneratorApp")
           .config("spark.hadoop.mapreduce.fileoutputcommitter.algorithm.version", "2")
           .getOrCreate()
+        // Rounds are indexed by their absolute number, including when resuming with --start-round.
+        val totalRounds = config.startRound + config.numberOfRounds
         val partitionDistributionMatrixOpt = buildPartitionDistributionMatrix(
           config.partitionDistribution,
           config.totalPartitions,
-          config.numberOfRounds)
+          totalRounds)
 
         val changeDataGenerator = new ChangeDataGenerator(spark, config.numberOfRounds)
         changeDataGenerator.generateWorkload(
           config.outputPath,
-          roundsDistribution = {
-            val dist = config.roundsDistribution
-            if (dist.size >= config.numberOfRounds) dist.take(config.numberOfRounds)
-            else dist ++ List.fill(config.numberOfRounds - dist.size)(dist.last)
-          },
+          roundsDistribution = expandRoundsDistribution(config.roundsDistribution, totalRounds),
           numColumns = config.numberColumns,
           recordSize = config.recordSize,
           updateRatio = config.updateRatio,
